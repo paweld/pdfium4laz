@@ -6,7 +6,7 @@ interface
 
 uses
   Classes, SysUtils, Types, Math, Forms, Controls, Graphics, Dialogs, ExtCtrls, StdCtrls, Spin, ComCtrls, LCLType, LazFileUtils,
-  PdfiumLib, PdfiumCore, PdfiumMerge, PdfiumAttachments;
+  PdfiumLib, PdfiumCore, PdfiumMerge, PdfiumAttachments, PdfiumPdfA;
 
 type
 
@@ -18,6 +18,7 @@ type
     bAttExtract: TButton;
     bAttOpen: TButton;
     bAttSave: TButton;
+    bAttSetSel: TButton;
     bMerge: TButton;
     bMergeAdd: TButton;
     bMergeClear: TButton;
@@ -32,6 +33,11 @@ type
     bVerOpen: TButton;
     bVerSave: TButton;
     cbVersion: TComboBox;
+    cbAttPdfA: TComboBox;
+    cbAttRel: TComboBox;
+    cbAttMime: TComboBox;
+    cbMovePdfA: TComboBox;
+    cbSplitPdfA: TComboBox;
     eAttDesc: TEdit;
     eAttSource: TEdit;
     eMoveSource: TEdit;
@@ -39,6 +45,15 @@ type
     eSplitSource: TEdit;
     eVerSource: TEdit;
     lAttDesc: TLabel;
+    lAttPdfA: TLabel;
+    lAttRel: TLabel;
+    lAttMime: TLabel;
+    lAttSrcInfo: TLabel;
+    lMoveSrcInfo: TLabel;
+    lSplitSrcInfo: TLabel;
+    lVerSrcInfo: TLabel;
+    lMovePdfA: TLabel;
+    lSplitPdfA: TLabel;
     lAttSource: TLabel;
     lMergeInfo: TLabel;
     lMoveAfter: TLabel;
@@ -80,6 +95,7 @@ type
     procedure bAttExtractClick(Sender: TObject);
     procedure bAttOpenClick(Sender: TObject);
     procedure bAttSaveClick(Sender: TObject);
+    procedure bAttSetSelClick(Sender: TObject);
     procedure bMergeAddClick(Sender: TObject);
     procedure bMergeClearClick(Sender: TObject);
     procedure bMergeClick(Sender: TObject);
@@ -102,8 +118,14 @@ type
   private
     FLibraryLoaded: Boolean;
     FSplitPageCount: Integer;
+    FSplitLevel: TPdfA3Conformance;
+    FSplitLevelReason: String;
+    FMoveLevel: TPdfA3Conformance;
+    FMoveLevelReason: String;
     FAttDoc: TPdfDocument;
     FAttList: TPdfAttachmentList;
+    FAttLevel: TPdfA3Conformance;
+    FAttLevelReason: String;
     FVerDoc: TPdfDocument;
     FMoveDoc: TPdfDocument;
     FMoveOrder: array of Integer;
@@ -115,11 +137,20 @@ type
     procedure LoadAttDocument(const AFileName: String);
     procedure RefreshAttachments;
     procedure UpdateAttButtons;
+    procedure UpdateAttPdfAOptions;
+    procedure FillPdfAOptions(ACombo: TComboBox; AHasDoc: Boolean; ALevel: TPdfA3Conformance; const AReason: String);
+    function ComboPdfA(ACombo: TComboBox): TPdfA3Conformance;
+    function AttMimeType: String;
+    function AttRelationship: TPdfAFRelationship;
+    procedure LogSourceLevel(ALevel: TPdfA3Conformance; const AReason: String);
+    procedure SetSourceInfo(ALabel: TLabel; AHasDoc: Boolean; AVersion: Integer; ALevel: TPdfA3Conformance;
+      const AReason: String);
     procedure CloseVerDocument;
     procedure LoadMoveDocument(const AFileName: String);
     procedure RefreshMovePages;
     function SelectedVersion: Integer;
-    procedure SaveDocument(var ADoc: TPdfDocument; const AOutputFile: String; AVersion: Integer);
+    procedure SaveDocument(var ADoc: TPdfDocument; const AOutputFile: String; AVersion: Integer;
+      AConformance: TPdfA3Conformance = pdfaNone);
   public
 
   end;
@@ -210,7 +241,13 @@ end;
 { TMainF }
 
 procedure TMainF.FormCreate(Sender: TObject);
+var
+  rel: TPdfAFRelationship;
 begin
+  cbAttRel.Items.Clear;
+  for rel := Low(TPdfAFRelationship) to High(TPdfAFRelationship) do
+    cbAttRel.Items.Add(PdfAFRelationshipName(rel));
+  cbAttRel.ItemIndex := Ord(afrUnspecified);
   FAttDoc := nil;
   FAttList := nil;
   FVerDoc := nil;
@@ -243,6 +280,9 @@ begin
   end;
   UpdateMergeButtons;
   UpdateSplitControls;
+  UpdateAttPdfAOptions;
+  FillPdfAOptions(cbSplitPdfA, False, pdfaNone, '');
+  FillPdfAOptions(cbMovePdfA, False, pdfaNone, '');
   UpdateAttButtons;
   RefreshMovePages;
 end;
@@ -271,20 +311,21 @@ end;
 { Saves ADoc to AOutputFile. PDFium reads a document loaded with LoadFromFile
   lazily, so the source file must stay intact while it is open - saving over
   it goes through a memory stream and reloads the document afterward. }
-procedure TMainF.SaveDocument(var ADoc: TPdfDocument; const AOutputFile: String; AVersion: Integer);
+procedure TMainF.SaveDocument(var ADoc: TPdfDocument; const AOutputFile: String; AVersion: Integer;
+  AConformance: TPdfA3Conformance);
 var
   ms: TMemoryStream;
   srcFile: String;
 begin
   if not SameFile(ADoc.FileName, AOutputFile) then
   begin
-    ADoc.SaveToFile(AOutputFile, AVersion);
+    ADoc.SaveToFile(AOutputFile, AVersion, AConformance);
     exit;
   end;
   srcFile := ADoc.FileName;
   ms := TMemoryStream.Create;
   try
-    ADoc.SaveToStream(ms, AVersion);
+    ADoc.SaveToStream(ms, AVersion, AConformance);
     ADoc.Close;
     ms.SaveToFile(AOutputFile);
   finally
@@ -415,16 +456,23 @@ begin
     seMovePage.Value := 1;
     seMoveAfter.Value := 0;
     Log(Format('Move source: "%s" (%d pages).', [odPDF.FileName, FMoveDoc.PageCount]));
+    LogSourceLevel(FMoveLevel, FMoveLevelReason);
   except
     on E: Exception do
       LogError('Could not open "' + odPDF.FileName + '"', E);
   end;
+  FillPdfAOptions(cbMovePdfA, FMoveDoc <> nil, FMoveLevel, FMoveLevelReason);
+  if FMoveDoc <> nil then
+    SetSourceInfo(lMoveSrcInfo, True, FMoveDoc.FileVersion, FMoveLevel, FMoveLevelReason)
+  else
+    SetSourceInfo(lMoveSrcInfo, False, 0, pdfaNone, '');
   RefreshMovePages;
 end;
 
 procedure TMainF.bMoveSaveClick(Sender: TObject);
 var
   outFile: String;
+  level: TPdfA3Conformance;
 begin
   if FMoveDoc = nil then
     exit;
@@ -434,8 +482,12 @@ begin
     exit;
   outFile := sdPDF.FileName;
   try
-    SaveDocument(FMoveDoc, outFile, 0);
-    Log(Format('Saved "%s".', [outFile]));
+    level := ComboPdfA(cbMovePdfA);
+    SaveDocument(FMoveDoc, outFile, 0, level);
+    if level = pdfaNone then
+      Log(Format('Saved "%s".', [outFile]))
+    else
+      Log(Format('Saved "%s" as %s (PDF 1.7).', [outFile, PDFA3_CONFORMANCE_NAMES[level]]));
     { Continue working on the saved file - page numbers start fresh from it. }
     LoadMoveDocument(outFile);
     eMoveSource.Text := outFile;
@@ -443,6 +495,11 @@ begin
     on E: Exception do
       LogError('Could not save "' + outFile + '"', E);
   end;
+  FillPdfAOptions(cbMovePdfA, FMoveDoc <> nil, FMoveLevel, FMoveLevelReason);
+  if FMoveDoc <> nil then
+    SetSourceInfo(lMoveSrcInfo, True, FMoveDoc.FileVersion, FMoveLevel, FMoveLevelReason)
+  else
+    SetSourceInfo(lMoveSrcInfo, False, 0, pdfaNone, '');
   RefreshMovePages;
 end;
 
@@ -504,6 +561,7 @@ var
   hasDoc: Boolean;
 begin
   hasDoc := FSplitPageCount > 0;
+  lSplitPdfA.Enabled := hasDoc;
   rgSplitMode.Enabled := hasDoc;
   seSplitFrom.Enabled := hasDoc and (rgSplitMode.ItemIndex = 1);
   seSplitTo.Enabled := hasDoc and (rgSplitMode.ItemIndex = 1);
@@ -523,18 +581,25 @@ end;
 procedure TMainF.bSplitOpenClick(Sender: TObject);
 var
   doc: TPdfDocument;
+  version: Integer;
 begin
+  version := 0;
   if not odPDF.Execute then
     exit;
   FSplitPageCount := 0;
+  FSplitLevel := pdfaNone;
+  FSplitLevelReason := '';
   eSplitSource.Text := '';
   doc := TPdfDocument.Create;
   try
     try
       doc.LoadFromFile(odPDF.FileName);
       FSplitPageCount := doc.PageCount;
+      FSplitLevel := doc.PdfA3Conformance(FSplitLevelReason);
+      version := doc.FileVersion;
       eSplitSource.Text := odPDF.FileName;
       Log(Format('Split source: "%s" (%d pages).', [odPDF.FileName, FSplitPageCount]));
+      LogSourceLevel(FSplitLevel, FSplitLevelReason);
     except
       on E: Exception do
         LogError('Could not open "' + odPDF.FileName + '"', E);
@@ -548,6 +613,8 @@ begin
   seSplitTo.Value := Max(FSplitPageCount, 1);
   if FSplitPageCount > 0 then
     eSplitPages.Text := '1-' + IntToStr(FSplitPageCount);
+  FillPdfAOptions(cbSplitPdfA, FSplitPageCount > 0, FSplitLevel, FSplitLevelReason);
+  SetSourceInfo(lSplitSrcInfo, FSplitPageCount > 0, version, FSplitLevel, FSplitLevelReason);
   UpdateSplitControls;
 end;
 
@@ -556,11 +623,16 @@ var
   pages: TIntegerDynArray;
   i: Integer;
   srcStream, destStream: TFileStream;
-  baseName: String;
+  baseName, levelText: String;
+  level: TPdfA3Conformance;
 begin
   if FSplitPageCount <= 0 then
     exit;
   baseName := ChangeFileExt(ExtractFileName(eSplitSource.Text), '');
+  level := ComboPdfA(cbSplitPdfA);
+  levelText := '';
+  if level <> pdfaNone then
+    levelText := ' as ' + PDFA3_CONFORMANCE_NAMES[level];
   try
     case rgSplitMode.ItemIndex of
       0:
@@ -574,11 +646,11 @@ begin
           pages[i] := i;
         Screen.Cursor := crHourGlass;
         try
-          PdfSplitPages(eSplitSource.Text, sddDir.FileName, pages);
+          PdfSplitPages(eSplitSource.Text, sddDir.FileName, pages, level);
         finally
           Screen.Cursor := crDefault;
         end;
-        Log(Format('Split %d pages into separate files in "%s".', [FSplitPageCount, sddDir.FileName]));
+        Log(Format('Split %d pages into separate files in "%s"%s.', [FSplitPageCount, sddDir.FileName, levelText]));
       end;
       1:
       begin
@@ -590,8 +662,8 @@ begin
           exit;
         if SameFile(sdPDF.FileName, eSplitSource.Text) then
           raise EConvertError.Create('The output file must not be the source file.');
-        PdfSplitRange(eSplitSource.Text, sdPDF.FileName, seSplitFrom.Value - 1, seSplitTo.Value - 1);
-        Log(Format('Saved pages %d-%d to "%s".', [seSplitFrom.Value, seSplitTo.Value, sdPDF.FileName]));
+        PdfSplitRange(eSplitSource.Text, sdPDF.FileName, seSplitFrom.Value - 1, seSplitTo.Value - 1, level);
+        Log(Format('Saved pages %d-%d to "%s"%s.', [seSplitFrom.Value, seSplitTo.Value, sdPDF.FileName, levelText]));
       end;
       2:
       begin
@@ -602,19 +674,19 @@ begin
           exit;
         if SameFile(sdPDF.FileName, eSplitSource.Text) then
           raise EConvertError.Create('The output file must not be the source file.');
-        { Stream variant - pages are taken in the order given, duplicates allowed. }
+        { Stream variant - pages are taken in the order given; duplicates are allowed only without PDF/A. }
         srcStream := TFileStream.Create(eSplitSource.Text, fmOpenRead or fmShareDenyWrite);
         try
           destStream := TFileStream.Create(sdPDF.FileName, fmCreate);
           try
-            PdfSplitToStream(srcStream, pages, destStream);
+            PdfSplitToStream(srcStream, pages, destStream, level);
           finally
             destStream.Free;
           end;
         finally
           srcStream.Free;
         end;
-        Log(Format('Saved %d selected pages (%s) to "%s".', [Length(pages), eSplitPages.Text, sdPDF.FileName]));
+        Log(Format('Saved %d selected pages (%s) to "%s"%s.', [Length(pages), eSplitPages.Text, sdPDF.FileName, levelText]));
       end;
     end;
   except
@@ -627,6 +699,92 @@ procedure TMainF.CloseAttDocument;
 begin
   FreeAndNil(FAttList);
   FreeAndNil(FAttDoc);
+  FAttLevel := pdfaNone;
+  FAttLevelReason := '';
+end;
+
+{ Only the levels the source allows (its own level or lower), the source's
+  own level preselected. }
+procedure TMainF.FillPdfAOptions(ACombo: TComboBox; AHasDoc: Boolean; ALevel: TPdfA3Conformance; const AReason: String);
+var
+  level: TPdfA3Conformance;
+begin
+  if not AHasDoc then
+    ALevel := pdfaNone;
+  ACombo.Items.BeginUpdate;
+  try
+    ACombo.Items.Clear;
+    ACombo.Items.AddObject('none', TObject(PtrInt(Ord(pdfaNone))));
+    for level := pdfa3b to ALevel do
+      ACombo.Items.AddObject(PDFA3_CONFORMANCE_NAMES[level], TObject(PtrInt(Ord(level))));
+  finally
+    ACombo.Items.EndUpdate;
+  end;
+  ACombo.ItemIndex := ACombo.Items.Count - 1;
+  ACombo.Enabled := AHasDoc and (ALevel <> pdfaNone);
+  if not AHasDoc then
+    ACombo.Hint := ''
+  else if ALevel = pdfaNone then
+    ACombo.Hint := 'The source is not PDF/A-3: ' + AReason
+  else
+    ACombo.Hint := 'The source is ' + PDFA3_CONFORMANCE_NAMES[ALevel] + ' - it can be saved at this or a lower level.';
+end;
+
+function TMainF.ComboPdfA(ACombo: TComboBox): TPdfA3Conformance;
+begin
+  Result := pdfaNone;
+  if ACombo.ItemIndex >= 0 then
+    Result := TPdfA3Conformance(PtrInt(ACombo.Items.Objects[ACombo.ItemIndex]));
+end;
+
+procedure TMainF.LogSourceLevel(ALevel: TPdfA3Conformance; const AReason: String);
+begin
+  if ALevel = pdfaNone then
+    Log('Source is not PDF/A-3: ' + AReason + '.')
+  else
+    Log('Source is ' + PDFA3_CONFORMANCE_NAMES[ALevel] + '.');
+end;
+
+procedure TMainF.SetSourceInfo(ALabel: TLabel; AHasDoc: Boolean; AVersion: Integer; ALevel: TPdfA3Conformance;
+  const AReason: String);
+begin
+  ALabel.Visible := AHasDoc;
+  if not AHasDoc then
+    exit;
+  if ALevel = pdfaNone then
+  begin
+    ALabel.Caption := Format('  PDF %s  |  not PDF/A-3  ', [VersionToStr(AVersion)]);
+    ALabel.Hint := AReason;
+  end
+  else
+  begin
+    ALabel.Caption := Format('  PDF %s  |  %s  ', [VersionToStr(AVersion), PDFA3_CONFORMANCE_NAMES[ALevel]]);
+    ALabel.Hint := '';
+  end;
+end;
+
+{ '' = derive the MIME type from the file extension on save. }
+function TMainF.AttMimeType: String;
+begin
+  Result := Trim(cbAttMime.Text);
+  if (Result <> '') and (Pos('/', Result) = 0) then
+    raise EConvertError.CreateFmt('"%s" is not a MIME type (e.g. "text/xml").', [Result]);
+end;
+
+function TMainF.AttRelationship: TPdfAFRelationship;
+begin
+  Result := afrUnspecified;
+  if cbAttRel.ItemIndex >= 0 then
+    Result := TPdfAFRelationship(cbAttRel.ItemIndex);
+end;
+
+procedure TMainF.UpdateAttPdfAOptions;
+begin
+  if FAttDoc <> nil then
+    SetSourceInfo(lAttSrcInfo, True, FAttDoc.FileVersion, FAttLevel, FAttLevelReason)
+  else
+    SetSourceInfo(lAttSrcInfo, False, 0, pdfaNone, '');
+  FillPdfAOptions(cbAttPdfA, FAttDoc <> nil, FAttLevel, FAttLevelReason);
 end;
 
 procedure TMainF.LoadAttDocument(const AFileName: String);
@@ -640,12 +798,15 @@ begin
     raise;
   end;
   FAttList := TPdfAttachmentList.Create(FAttDoc);
+  FAttLevel := FAttDoc.PdfA3Conformance(FAttLevelReason);
 end;
 
 procedure TMainF.RefreshAttachments;
 var
   i: Integer;
   item: TListItem;
+  rel: TPdfAFRelationship;
+  mimeType: String;
 begin
   lvAttachments.Items.BeginUpdate;
   try
@@ -657,6 +818,14 @@ begin
         item := lvAttachments.Items.Add;
         item.Caption := FAttList[i].Name;
         item.SubItems.Add(Format('%.1f kB', [FAttList[i].Size / 1024]));
+        mimeType := FAttList[i].Subtype;
+        if mimeType = '' then
+          mimeType := '(not set)';
+        item.SubItems.Add(mimeType);
+        if FAttList[i].GetAFRelationship(rel) then
+          item.SubItems.Add(PdfAFRelationshipName(rel))
+        else
+          item.SubItems.Add('(not set)');
         item.SubItems.Add(FAttList[i].Description);
         item.SubItems.Add(FAttList[i].CreationDate);
       end;
@@ -677,6 +846,9 @@ begin
   eAttDesc.Enabled := hasDoc;
   bAttDelete.Enabled := hasSel;
   bAttExtract.Enabled := hasSel;
+  bAttSetSel.Enabled := hasSel;
+  cbAttRel.Enabled := hasDoc;
+  cbAttMime.Enabled := hasDoc;
   bAttSave.Enabled := hasDoc;
 end;
 
@@ -693,6 +865,7 @@ begin
     LoadAttDocument(odPDF.FileName);
     eAttSource.Text := odPDF.FileName;
     Log(Format('Attachments source: "%s" (%d attachments).', [odPDF.FileName, FAttList.Count]));
+    LogSourceLevel(FAttLevel, FAttLevelReason);
   except
     on E: Exception do
     begin
@@ -700,15 +873,27 @@ begin
       LogError('Could not open "' + odPDF.FileName + '"', E);
     end;
   end;
+  UpdateAttPdfAOptions;
   RefreshAttachments;
 end;
 
 procedure TMainF.bAttAddClick(Sender: TObject);
 var
   item: TPdfAttachmentItem;
-  attName: String;
+  attName, mimeType: String;
 begin
-  if (FAttList = nil) or not odAny.Execute then
+  if FAttList = nil then
+    exit;
+  try
+    mimeType := AttMimeType;
+  except
+    on E: Exception do
+    begin
+      LogError('Invalid MIME type', E);
+      exit;
+    end;
+  end;
+  if not odAny.Execute then
     exit;
   attName := ExtractFileName(odAny.FileName);
   try
@@ -717,8 +902,13 @@ begin
     if eAttDesc.Text <> '' then
       item.SetDescription(eAttDesc.Text);
     item.SetStringValue(PDF_ATTACHMENT_KEY_CREATIONDATE, FormatDateTime('"D:"yyyymmddhhnnss', Now));
-    Log(Format('Added attachment "%s" (%d bytes) - use "Save PDF as..." to write the document.',
-      [attName, item.Size]));
+    item.SetAFRelationship(AttRelationship);
+    if mimeType <> '' then
+      item.SetSubtype(mimeType);
+    if mimeType = '' then
+      mimeType := PdfMimeTypeFromFileName(attName) + ' (from extension)';
+    Log(Format('Added attachment "%s" (%d bytes, %s, relationship %s) - use "Save PDF as..." to write the document.',
+      [attName, item.Size, mimeType, PdfAFRelationshipName(AttRelationship)]));
   except
     on E: Exception do
       LogError('Could not add attachment "' + attName + '"', E);
@@ -745,6 +935,28 @@ begin
   RefreshAttachments;
 end;
 
+procedure TMainF.bAttSetSelClick(Sender: TObject);
+var
+  item: TPdfAttachmentItem;
+  mimeType: String;
+begin
+  if (FAttList = nil) or (lvAttachments.Selected = nil) then
+    exit;
+  item := FAttList[lvAttachments.Selected.Index];
+  try
+    mimeType := AttMimeType;
+    item.SetAFRelationship(AttRelationship);
+    if mimeType <> '' then
+      item.SetSubtype(mimeType);
+    Log(Format('Attachment "%s": relationship %s, MIME type %s - use "Save PDF as..." to write the document.',
+      [item.Name, PdfAFRelationshipName(AttRelationship), item.Subtype]));
+  except
+    on E: Exception do
+      LogError('Could not change attachment "' + item.Name + '"', E);
+  end;
+  RefreshAttachments;
+end;
+
 procedure TMainF.bAttExtractClick(Sender: TObject);
 var
   item: TPdfAttachmentItem;
@@ -767,6 +979,7 @@ end;
 procedure TMainF.bAttSaveClick(Sender: TObject);
 var
   outFile: String;
+  level: TPdfA3Conformance;
 begin
   if FAttDoc = nil then
     exit;
@@ -778,8 +991,12 @@ begin
   try
     { Attachment handles do not survive a reload - drop the list first. }
     FreeAndNil(FAttList);
-    SaveDocument(FAttDoc, outFile, 0);
-    Log(Format('Saved "%s".', [outFile]));
+    level := ComboPdfA(cbAttPdfA);
+    SaveDocument(FAttDoc, outFile, 0, level);
+    if level = pdfaNone then
+      Log(Format('Saved "%s".', [outFile]))
+    else
+      Log(Format('Saved "%s" as %s (PDF 1.7).', [outFile, PDFA3_CONFORMANCE_NAMES[level]]));
     { Reopen the saved file so the list shows what actually got written. }
     LoadAttDocument(outFile);
     eAttSource.Text := outFile;
@@ -789,6 +1006,7 @@ begin
   end;
   if (FAttDoc <> nil) and (FAttList = nil) then
     FAttList := TPdfAttachmentList.Create(FAttDoc);
+  UpdateAttPdfAOptions;
   RefreshAttachments;
 end;
 
@@ -809,6 +1027,7 @@ begin
     FreeAndNil(FMoveDoc);
     raise;
   end;
+  FMoveLevel := FMoveDoc.PdfA3Conformance(FMoveLevelReason);
   SetLength(FMoveOrder, FMoveDoc.PageCount);
   for i := 0 to High(FMoveOrder) do
     FMoveOrder[i] := i + 1;
@@ -853,6 +1072,9 @@ begin
 end;
 
 procedure TMainF.bVerOpenClick(Sender: TObject);
+var
+  level: TPdfA3Conformance;
+  reason: String;
 begin
   if not odPDF.Execute then
     exit;
@@ -860,13 +1082,17 @@ begin
   eVerSource.Text := '';
   lVerCurrent.Caption := 'Current version: -';
   bVerSave.Enabled := False;
+  SetSourceInfo(lVerSrcInfo, False, 0, pdfaNone, '');
   FVerDoc := TPdfDocument.Create;
   try
     FVerDoc.LoadFromFile(odPDF.FileName);
     eVerSource.Text := odPDF.FileName;
     lVerCurrent.Caption := 'Current version: PDF ' + VersionToStr(FVerDoc.FileVersion);
     bVerSave.Enabled := True;
+    level := FVerDoc.PdfA3Conformance(reason);
+    SetSourceInfo(lVerSrcInfo, True, FVerDoc.FileVersion, level, reason);
     Log(Format('Version source: "%s" (PDF %s).', [odPDF.FileName, VersionToStr(FVerDoc.FileVersion)]));
+    LogSourceLevel(level, reason);
   except
     on E: Exception do
     begin

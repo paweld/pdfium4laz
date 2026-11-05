@@ -16,6 +16,7 @@ type
 
   TMainF = class(TForm)
     bSaveAtt: TButton;
+    bPdfInfo: TButton;
     bZoomAuto: TButton;
     bZoomIn: TButton;
     bOpen: TButton;
@@ -76,6 +77,7 @@ type
     procedure bGetTextClick(Sender: TObject);
     procedure bNextClick(Sender: TObject);
     procedure bOpenClick(Sender: TObject);
+    procedure bPdfInfoClick(Sender: TObject);
     procedure bPrevClick(Sender: TObject);
     procedure bPrintClick(Sender: TObject);
     procedure bSaveAsImageClick(Sender: TObject);
@@ -136,7 +138,7 @@ implementation
 { TMainF }
 
 uses
-  TextU, ImageU, AttachmentU, PrintU;
+  TextU, ImageU, AttachmentU, PrintU, DocInfoU;
 
 const
   PageCaptionArr: array [0..87] of String = ('page', 'strona', 'bladsy', 'bladzijde', 'bogga', 'duilleag', 'faqe',
@@ -646,6 +648,19 @@ begin
   bNext.Enabled := FPdfDoc.PageCount > 1;
   ePageCount.Text := '/ ' + IntToStr(FPdfDoc.PageCount);
   PdfViewer1.SetFocus;
+end;
+
+procedure TMainF.bPdfInfoClick(Sender: TObject);
+begin
+  if (FPdfDoc = nil) or (FPdfDoc.Handle = nil) then
+    exit;
+  Application.CreateForm(TDocInfoF, DocInfoF);
+  try
+    DocInfoF.ShowDocumentInfo(FPdfDoc);
+    DocInfoF.ShowModal;
+  finally
+    FreeAndNil(DocInfoF);
+  end;
 end;
 
 procedure TMainF.sePageNoChange(Sender: TObject);

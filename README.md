@@ -38,6 +38,8 @@ The package contains **2 visual components** (installed on the **PDFium** tab of
 - Rotating pages
 - Adding and deleting file attachments
 - Saving the document, optionally as a different PDF version (1.4, 1.5, 1.6, 1.7, 2.0)
+- Setting the document language and the language of attachment descriptions
+- Detecting the PDF/A-3 level (3a, 3u, 3b) and keeping it when saving, splitting and merging (see [PDF/A-3](#pdfa-3))
 
 ## Requirements
 
@@ -91,6 +93,7 @@ Author: **Paweł Dmitruk** ([paweld](https://github.com/paweld))
 | `PdfiumLinks` | links |
 | `PdfiumMerge` | merging and splitting |
 | `PdfiumPrint` | printing |
+| `PdfiumPdfA` | PDF/A-3 support (`TPdfA3Conformance`, `TPdfAFRelationship`, `PDF_LANGUAGES`) |
 
 Page indices are **0-based** everywhere (the only exception is the print page specification string,
 which uses 1-based page numbers, like a print dialog).
@@ -431,4 +434,200 @@ encoding as `FileVersion` (14 = 1.4, 17 = 1.7, 20 = 2.0). `0` (the default) keep
 ```pascal
 Doc.LoadFromFile('source.pdf');
 Doc.SaveToFile('source_pdf17.pdf', 17);
+```
+
+This does not work for PDF/A-3 output - a PDF/A-3 file is always saved as PDF 1.7 (see [Saving as PDF/A-3](#saving-as-pdfa-3)).
+
+## PDF/A-3
+
+PDF/A-3 support is in the unit `PdfiumPdfA`. The conformance level is a `TPdfA3Conformance` value: `pdfaNone`,
+`pdfa3b`, `pdfa3u` or `pdfa3a`. The values are ordered by increasing requirements, so levels can be compared with
+`<` / `>=`. `PDFA3_CONFORMANCE_NAMES[Level]` gives a display name (`'PDF/A-3a'`, ...).
+
+### Checking the conformance level
+
+`Doc.PdfA3Conformance` returns the level declared in the XMP metadata, confirmed by the structural prerequisites:
+
+- a PDF 1.0-1.7 file header (PDF 2.0 files are never PDF/A-3),
+- the document is not encrypted,
+- a PDF/A output intent (all levels),
+- tagging (`/MarkInfo`) and a structure tree (3a only).
+
+When any prerequisite of the declared level is missing the result is `pdfaNone`. The overload with an `out`
+parameter also returns the reason why the document is not PDF/A-3:
+
+```pascal
+uses
+  PdfiumCore, PdfiumPdfA;
+
+var
+  Level: TPdfA3Conformance;
+  Reason: string;
+begin
+  Doc.LoadFromFile('invoice.pdf');
+  Level := Doc.PdfA3Conformance(Reason);
+  if Level = pdfaNone then
+    ShowMessage('Not PDF/A-3: ' + Reason)            // e.g. 'the document is encrypted'
+  else
+    ShowMessage('Conforms to ' + PDFA3_CONFORMANCE_NAMES[Level]);
+end;
+```
+
+This is not a full validation of the content (colors, transparency, fonts, ...) - use
+[veraPDF](https://verapdf.org) for that. Fonts can be checked with the two functions below.
+
+### Checking embedded fonts
+
+`Doc.HasAllFontsEmbedded` is a separate, optional and slower check that every font used by the pages - including
+form XObjects, patterns, soft masks, Type3 glyph resources and annotation appearances - has an embedded font
+program (required by every PDF/A level). `Reason` names the first missing font and its page index:
+
+```pascal
+if not Doc.HasAllFontsEmbedded(Reason) then
+  ShowMessage(Reason);  // 'font "Helvetica" used on page index 0 is not embedded'
+```
+
+### Checking the Unicode mapping of fonts
+
+`Doc.HasUnicodeMapping` is a second optional check, for the text requirement of PDF/A-3u and 3a: every used font
+must map its character codes to Unicode (ISO 32000-1, 9.10.2) through a `/ToUnicode` CMap, a standard encoding
+(`WinAnsiEncoding`, ...), `/Differences` with Adobe Glyph List names, or the built-in encoding of an embedded Type1
+font program with such names (simple fonts), or a predefined non-Identity CMap of the Adobe GB1/CNS1/Japan1/Korea1
+collections (Type0 fonts). It does not check the individual values inside a `/ToUnicode` CMap (veraPDF rule
+6.2.11.7.2-2) - on 36 sample files it agreed with veraPDF's 3u result on 35, the remaining one being exactly
+that case.
+
+```pascal
+if (Doc.PdfA3Conformance >= pdfa3u) and not Doc.HasUnicodeMapping(Reason) then
+  ShowMessage('Declared 3u/3a, but: ' + Reason);  // 'font "Symbol" used on page index 0 has no Unicode mapping'
+```
+
+Neither check is part of `PdfA3Conformance` - a document declared as 3u/3a is reported as such even when
+`HasUnicodeMapping` fails, and saving never embeds a font or adds a missing mapping, it only changes the
+declaration.
+
+### Saving as PDF/A-3
+
+The last parameter of `SaveToFile` / `SaveToStream` (`AConformance`, default `pdfaNone`) writes a PDF/A-3 file of
+the given level after simple edits - reordering pages, rotating pages, adding/deleting attachments. Conditions:
+
+- the source document must itself be PDF/A-3 (`PdfA3Conformance <> pdfaNone`),
+- the requested level must not be higher than the source's own level - a lower one is allowed (a 3a file can be
+  saved as 3u or 3b, a 3b file cannot be saved as 3a); pass `Doc.PdfA3Conformance` to keep the source's level,
+- a PDF/A-3 file is always written as PDF 1.7, so choosing another version (see
+  [Saving as a different PDF version](#saving-as-a-different-pdf-version)) does not work in this mode:
+  `AVersion` must be `0` (the default - 1.7 is then used whatever the source's own version) or `17`.
+
+Otherwise `EPdfiumError` is raised.
+
+```pascal
+Doc.LoadFromFile('invoice.pdf');                         // PDF/A-3a
+Doc.MovePages([1], 0);
+Doc.SaveToFile('invoice_3a.pdf', 0, Doc.PdfA3Conformance); // keeps the source's level (3a)
+Doc.SaveToFile('invoice_3b.pdf', 0, pdfa3b);               // lower level - allowed
+Doc.SaveToFile('invoice_20.pdf', 20, pdfa3b);              // EPdfiumError - PDF/A-3 is always PDF 1.7
+```
+
+When saving it:
+
+- completes every embedded file (`/AFRelationship`, `/F` + `/UF`, MIME type, modification date, `/Desc`)
+  and lists it in the catalog `/AF` array; deleted attachments are removed from `/AF`,
+- updates `ModDate` in the Info dictionary together with `xmp:ModifyDate` / `xmp:MetadataDate`,
+- declares the requested level in `pdfaid:conformance`.
+
+With `pdfaNone` (also the default of a plain `SaveToFile(FileName)`) a PDF/A identification in the XMP metadata
+(`pdfaid:part`, `conformance`, ...) is removed, because the result is no longer guaranteed to conform; files
+without one are written exactly as before.
+
+### Splitting PDF/A-3 files
+
+The same `AConformance` parameter of `PdfSplitPages`, `PdfSplitRange` and `PdfSplitToStream` writes the selected
+pages as PDF/A-3, with the same conditions as saving (the source must be PDF/A-3 of at least the requested level).
+The structure tree, bookmarks and destinations are kept for the selected pages only (a page may not be selected
+twice).
+
+```pascal
+uses
+  PdfiumMerge, PdfiumPdfA;
+
+PdfSplitRange('invoice.pdf', 'page1.pdf', 0, 0, pdfa3a);   // invoice.pdf must be PDF/A-3a
+PdfSplitPages('invoice.pdf', 'C:\Output', [0, 2], pdfa3b); // a 3a, 3u or 3b source
+```
+
+### Merging PDF/A-3 files
+
+When merging with `AConformance` set, **every** source file must be PDF/A-3 of at least the requested level, so
+the result can have at most the level of the lowest source file (e.g. 3a + 3b -> `pdfa3b`; requesting `pdfa3a`
+raises `EPdfiumError`). All files must also use output intents with the same number of color components. Merging
+combines the structure trees (one root element), bookmarks, attachments, form fields and page labels; XMP metadata
+and the output intent come from the first file. Without `AConformance` (`pdfaNone`) the files are merged by PDFium
+and the result is not PDF/A.
+
+```pascal
+uses
+  PdfiumCore, PdfiumMerge, PdfiumPdfA;
+
+function LowestPdfA3Level(const AFiles: array of string): TPdfA3Conformance;
+var
+  Doc: TPdfDocument;
+  i: Integer;
+begin
+  Result := pdfa3a;
+  for i := 0 to High(AFiles) do
+  begin
+    Doc := TPdfDocument.Create;
+    try
+      Doc.LoadFromFile(AFiles[i]);
+      if Doc.PdfA3Conformance < Result then
+        Result := Doc.PdfA3Conformance;
+    finally
+      Doc.Free;
+    end;
+  end;
+end;
+...
+Level := LowestPdfA3Level(['a.pdf', 'b.pdf']);
+if Level = pdfaNone then
+  PdfMergeFiles(['a.pdf', 'b.pdf'], 'merged.pdf')         // at least one file is not PDF/A-3
+else
+  PdfMergeFiles(['a.pdf', 'b.pdf'], 'merged.pdf', Level); // the lowest level of all files
+```
+
+### Attachments and language in PDF/A-3
+
+PDF/A-3 allows any embedded file, but each one must describe its relationship to the document
+(`/AFRelationship`, e.g. Factur-X / ZUGFeRD invoices use `afrAlternative`), its MIME type and description:
+
+```pascal
+uses
+  PdfiumCore, PdfiumAttachments, PdfiumPdfA;
+...
+Attachments := TPdfAttachmentList.Create(Doc);
+try
+  Item := Attachments.Add('factur-x.xml');
+  Item.SetData(XmlBytes);
+  Item.SetDescription('Factur-X invoice');
+  Item.SetAFRelationship(afrAlternative);  // default: afrUnspecified
+  Item.SetSubtype('text/xml');             // default: derived from the file extension
+  Item.SetLanguage('en-GB');               // language of the description
+finally
+  Attachments.Free;
+end;
+Doc.SetLanguage('pl-PL');                                  // catalog /Lang
+Doc.SaveToFile('invoice.pdf', 0, Doc.PdfA3Conformance);
+```
+
+`SetAFRelationship`, `SetSubtype` and `SetLanguage` of an attachment are also written by a normal save (with
+`pdfaNone`). `Item.GetAFRelationship(Rel)` returns the relationship set with `SetAFRelationship` or, if none, the
+one stored in the document (`False` when there is neither - PDFium cannot read it, so the list reads it once
+through its own copy of the document); `Item.Subtype` returns the MIME type the same way.
+
+Language codes are case-insensitive and accept `-` or `_` (`'EN_gb'` becomes `'en-GB'`); `Language` always returns
+the canonical form. `PdfiumPdfA` has a dictionary of common languages, e.g. for a combo box:
+
+```pascal
+for i := 0 to High(PDF_LANGUAGES) do
+  ComboBox1.Items.Add(PDF_LANGUAGES[i].Code + ' - ' + PDF_LANGUAGES[i].Name);  // 'pl-PL - Polish (Poland)'
+Code := PdfNormalizeLanguage('PL_pl');                                       // 'pl-PL', '' if invalid
+Index := PdfFindLanguage('pl-pl');                                           // index into PDF_LANGUAGES or -1
 ```

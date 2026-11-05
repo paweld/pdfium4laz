@@ -5,7 +5,7 @@ unit PdfiumCore;
 interface
 
 uses
-  Classes, SysUtils, Graphics, fgl, SyncObjs, PdfiumLib, PdfiumRender;
+  Classes, SysUtils, Graphics, fgl, SyncObjs, PdfiumLib, PdfiumRender, PdfiumPdfA;
 
 type
   TPdfPermission = (ppPrint, ppModify, ppCopy, ppAnnotate, ppFillForms, ppExtract, ppAssemble, ppPrintHigh);
@@ -83,7 +83,9 @@ type
     FPages: TPdfPageList;
     FClosing: Boolean;
     FLock: TCriticalSection;
+    FAttachmentMeta: TPdfAFMetaList;
     procedure RemovePage(APage: TPdfPage);
+    procedure SaveRawToStream(ADest: TStream; AVersion: Integer);
     function GetPageSize(AIndex: Integer): TPdfPageSize;
     function GetPage(AIndex: Integer): TPdfPage;
   public
@@ -109,6 +111,10 @@ type
     function FileIdentifier(APermanent: Boolean = True): TBytes;
     function FormType: TPdfFormType;
     function Language: String; // from pdfium/7919
+    { Sets the catalog /Lang (RFC 3066 tag, e.g. "pl-PL"); raises
+      EPdfiumError for an invalid tag. Uses FPDFCatalog_SetLanguage when the
+      PDFium build has it, otherwise the value is written on the next save. }
+    procedure SetLanguage(const AValue: String);
     { Moves the pages at AIndices (0-based, any order, no duplicates) so they
       end up, in the order given, starting at ADestIndex. Every currently
       cached TPdfPage is closed and dropped as part of this call, since each
@@ -116,12 +122,36 @@ type
       changes - the next Pages[AIndex] for any index reloads a fresh
       handle for whatever now sits at that index. }
     procedure MovePages(const AIndices: array of Integer; ADestIndex: Integer);
+    { PDF/A-3 conformance level declared in the XMP metadata and confirmed by
+      the structural prerequisites (see CosCheckPdfA3); pdfaNone with
+      AReason otherwise. Not a full content validation (colors, ...). }
+    function PdfA3Conformance: TPdfA3Conformance; overload;
+    function PdfA3Conformance(out AReason: String): TPdfA3Conformance; overload;
+    { Optional, slower check (not part of PdfA3Conformance): every font used by the
+      pages, form XObjects, patterns, soft masks and annotation appearances
+      has an embedded font program. AReason names the first missing font. }
+    function HasAllFontsEmbedded: Boolean; overload;
+    function HasAllFontsEmbedded(out AReason: String): Boolean; overload;
+    { Optional check (not part of PdfA3Conformance) of the PDF/A-3u/3a text
+      requirement: every used font maps its character codes to Unicode
+      (/ToUnicode, a standard encoding, Adobe Glyph List names, or a
+      predefined Adobe CJK CMap). AReason names the first font without one. }
+    function HasUnicodeMapping: Boolean; overload;
+    function HasUnicodeMapping(out AReason: String): Boolean; overload;
     { Saves the document to ADest. AVersion, when nonzero, forces the PDF
       version of the saved file (same encoding as FileVersion, e.g. 17 for
       1.7) via FPDF_SaveWithVersion; when 0 (the default) FPDF_SaveAsCopy is
-      used instead, which keeps the document's own existing version. }
-    procedure SaveToStream(ADest: TStream; AVersion: Integer = 0);
-    procedure SaveToFile(const AOutputPath: String; AVersion: Integer = 0);
+      used instead, which keeps the document's own existing version.
+      AConformance other than pdfaNone writes a PDF/A-3 file of that level
+      (completes embedded files, /AF, dates, pdfaid:conformance), always as
+      PDF 1.7 - AVersion must then be 0 or 17. Raises EPdfiumError if the
+      document's own level is lower (or pdfaNone). With pdfaNone a PDF/A
+      identification in the XMP metadata is removed, since the result is
+      not guaranteed to conform any more. }
+    procedure SaveToStream(ADest: TStream; AVersion: Integer = 0; AConformance: TPdfA3Conformance = pdfaNone);
+    procedure SaveToFile(const AOutputPath: String; AVersion: Integer = 0; AConformance: TPdfA3Conformance = pdfaNone);
+    { Fresh COS copy of the current document state. Internal use by companion units. }
+    function CreateCosDocument: TCosDocument;
     property Handle: FPDF_DOCUMENT read FHandle;
     property FileName: String read FFileName;
     { 0-based, up to PageCount - 1. Pages are loaded on first access and cached. }
@@ -131,6 +161,8 @@ type
     { Per-document PDFium call lock - every raw call touching this document,
       from any thread, must hold it. Internal use by companion units. }
     property Lock: TCriticalSection read FLock;
+    { Attachment values written on save. Internal use by PdfiumAttachments. }
+    property AttachmentMeta: TPdfAFMetaList read FAttachmentMeta;
   end;
 
 implementation
@@ -419,12 +451,14 @@ begin
   FLock := TPdfiumLock.Create;
   PdfiumInitialize(ALibraryPath);
   FPages := TPdfPageList.Create;
+  FAttachmentMeta := TPdfAFMetaList.Create;
 end;
 
 destructor TPdfDocument.Destroy;
 begin
   Close;
   FPages.Free;
+  FAttachmentMeta.Free;
   FLock.Free;
   PdfiumFinalize;
   inherited Destroy;
@@ -485,6 +519,8 @@ begin
   end;
   FFileName := '';
   FStream := nil;
+  FAttachmentMeta.Clear;
+  FAttachmentMeta.DocumentLanguage := '';
   FClosing := False;
 end;
 
@@ -618,10 +654,12 @@ begin
   FLock.Enter;
   try
     neededBytes := FPDF_GetFileIdentifier(FHandle, idType, nil, 0);
-    if neededBytes = 0 then
+    if neededBytes <= 1 then
       exit;
     SetLength(Result, neededBytes);
     FPDF_GetFileIdentifier(FHandle, idType, @Result[0], neededBytes);
+    // neededBytes includes a NUL terminator that is not part of the /ID value
+    SetLength(Result, neededBytes - 1);
   finally
     FLock.Leave;
   end;
@@ -651,8 +689,8 @@ var
   neededBytes: LongWord;
   buffer: array of WideChar;
 begin
-  Result := '';
-  if not Assigned(FPDFCatalog_GetLanguage) then
+  Result := FAttachmentMeta.DocumentLanguage;
+  if (Result <> '') or not Assigned(FPDFCatalog_GetLanguage) then
     exit;
   FLock.Enter;
   try
@@ -662,9 +700,36 @@ begin
     SetLength(buffer, neededBytes div 2);
     FPDFCatalog_GetLanguage(FHandle, @buffer[0], neededBytes);
     Result := PWideChar(@buffer[0]);
+    if PdfNormalizeLanguage(Result) <> '' then
+      Result := PdfNormalizeLanguage(Result);
   finally
     FLock.Leave;
   end;
+end;
+
+procedure TPdfDocument.SetLanguage(const AValue: String);
+var
+  ok: FPDF_BOOL;
+  code: String;
+begin
+  code := PdfNormalizeLanguage(AValue);
+  if code = '' then
+    raise EPdfiumError.Create(Format('SetLanguage: "%s" is not a valid language tag (e.g. "pl-PL").', [AValue]));
+  if FHandle = nil then
+    raise EPdfiumError.Create('SetLanguage: no document is loaded.');
+  if Assigned(FPDFCatalog_SetLanguage) then
+  begin
+    FLock.Enter;
+    try
+      ok := FPDFCatalog_SetLanguage(FHandle, PWideChar(UnicodeString(code)));
+    finally
+      FLock.Leave;
+    end;
+    if ok = 0 then
+      raise EPdfiumError.Create(Format('SetLanguage: could not set the document language to "%s".', [AValue]));
+  end
+  else
+    FAttachmentMeta.DocumentLanguage := code;
 end;
 
 function TPdfDocument.GetPage(AIndex: Integer): TPdfPage;
@@ -706,7 +771,7 @@ begin
     FPages[i].Free;
 end;
 
-procedure TPdfDocument.SaveToStream(ADest: TStream; AVersion: Integer);
+procedure TPdfDocument.SaveRawToStream(ADest: TStream; AVersion: Integer);
 var
   sfw: TCoreStreamFileWrite;
   ok: FPDF_BOOL;
@@ -727,13 +792,167 @@ begin
     raise EPdfiumError.Create('SaveToStream: could not save the document.');
 end;
 
-procedure TPdfDocument.SaveToFile(const AOutputPath: String; AVersion: Integer);
+function TPdfDocument.CreateCosDocument: TCosDocument;
+var
+  ms: TMemoryStream;
+begin
+  ms := TMemoryStream.Create;
+  try
+    SaveRawToStream(ms, 0);
+    ms.Position := 0;
+    Result := TCosDocument.Create;
+    try
+      Result.LoadFromStream(ms);
+      // FPDF_SaveAsCopy writes "%PDF-1.0" for a PDF 2.0 source - keep the original header version
+      if FileVersion > 0 then
+        Result.Version := Format('%d.%d', [FileVersion div 10, FileVersion mod 10]);
+    except
+      Result.Free;
+      raise;
+    end;
+  finally
+    ms.Free;
+  end;
+end;
+
+function TPdfDocument.PdfA3Conformance: TPdfA3Conformance;
+var
+  reason: String;
+begin
+  Result := PdfA3Conformance(reason);
+end;
+
+function TPdfDocument.PdfA3Conformance(out AReason: String): TPdfA3Conformance;
+var
+  cos: TCosDocument;
+begin
+  Result := pdfaNone;
+  AReason := 'no document is loaded';
+  if FHandle = nil then
+    exit;
+  if IsEncrypted then
+  begin
+    AReason := 'the document is encrypted';
+    exit;
+  end;
+  cos := CreateCosDocument;
+  try
+    Result := CosCheckPdfA3(cos, AReason);
+  finally
+    cos.Free;
+  end;
+end;
+
+function TPdfDocument.HasAllFontsEmbedded: Boolean;
+var
+  reason: String;
+begin
+  Result := HasAllFontsEmbedded(reason);
+end;
+
+function TPdfDocument.HasAllFontsEmbedded(out AReason: String): Boolean;
+var
+  cos: TCosDocument;
+begin
+  Result := False;
+  AReason := 'no document is loaded';
+  if FHandle = nil then
+    exit;
+  cos := CreateCosDocument;
+  try
+    Result := CosCheckFontsEmbedded(cos, AReason);
+  finally
+    cos.Free;
+  end;
+end;
+
+function TPdfDocument.HasUnicodeMapping: Boolean;
+var
+  reason: String;
+begin
+  Result := HasUnicodeMapping(reason);
+end;
+
+function TPdfDocument.HasUnicodeMapping(out AReason: String): Boolean;
+var
+  cos: TCosDocument;
+begin
+  Result := False;
+  AReason := 'no document is loaded';
+  if FHandle = nil then
+    exit;
+  cos := CreateCosDocument;
+  try
+    Result := CosCheckUnicodeMapping(cos, AReason);
+  finally
+    cos.Free;
+  end;
+end;
+
+procedure TPdfDocument.SaveToStream(ADest: TStream; AVersion: Integer; AConformance: TPdfA3Conformance);
+var
+  cos: TCosDocument;
+  ms: TMemoryStream;
+  reason: String;
+  level: TPdfA3Conformance;
+begin
+  if (AConformance = pdfaNone) and not FAttachmentMeta.HasOverrides then
+  begin
+    ms := TMemoryStream.Create;
+    try
+      SaveRawToStream(ms, AVersion);
+      PdfCopyWithoutPdfAIdentification(ms, ADest);
+    finally
+      ms.Free;
+    end;
+    exit;
+  end;
+  if AConformance <> pdfaNone then
+  begin
+    if (AVersion <> 0) and (AVersion <> 17) then
+      raise EPdfiumError.Create(Format('SaveToStream: PDF/A-3 requires PDF version 1.7, not %d.%d.', [AVersion div 10, AVersion mod 10]));
+    AVersion := 17;
+    if IsEncrypted then
+      raise EPdfiumError.Create('SaveToStream: the document cannot be saved as PDF/A-3 - the document is encrypted.');
+  end;
+  ms := TMemoryStream.Create;
+  cos := TCosDocument.Create;
+  try
+    SaveRawToStream(ms, AVersion);
+    ms.Position := 0;
+    cos.LoadFromStream(ms);
+    if AConformance <> pdfaNone then
+    begin
+      if FileVersion > 0 then
+        cos.Version := Format('%d.%d', [FileVersion div 10, FileVersion mod 10]);
+      level := CosCheckPdfA3(cos, reason);
+      cos.Version := '1.7';
+      if level = pdfaNone then
+        raise EPdfiumError.Create('SaveToStream: the document is not PDF/A-3 - ' + reason + '.');
+      if level < AConformance then
+        raise EPdfiumError.Create(Format('SaveToStream: the document is %s and cannot be saved as %s.',
+          [PDFA3_CONFORMANCE_NAMES[level], PDFA3_CONFORMANCE_NAMES[AConformance]]));
+      CosApplyPdfA3(cos, FAttachmentMeta, Now, AConformance);
+    end
+    else
+    begin
+      CosApplyAttachmentMeta(cos, FAttachmentMeta);
+      CosRemovePdfAIdentification(cos);
+    end;
+    cos.SaveToStream(ADest);
+  finally
+    cos.Free;
+    ms.Free;
+  end;
+end;
+
+procedure TPdfDocument.SaveToFile(const AOutputPath: String; AVersion: Integer; AConformance: TPdfA3Conformance);
 var
   stream: TFileStream;
 begin
   stream := TFileStream.Create(AOutputPath, fmCreate);
   try
-    SaveToStream(stream, AVersion);
+    SaveToStream(stream, AVersion, AConformance);
   finally
     stream.Free;
   end;

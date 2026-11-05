@@ -5,7 +5,7 @@ unit PdfiumAttachments;
 interface
 
 uses
-  Classes, SysUtils, SyncObjs, PdfiumLib, PdfiumCore;
+  Classes, SysUtils, SyncObjs, PdfiumLib, PdfiumCore, PdfiumPdfA;
 
 const
   { PDFium has no key-enumeration call - this is the complete set HasKey/
@@ -21,18 +21,35 @@ const
 type
   TPdfAttachmentValueType = (avUnknown, avBoolean, avNumber, avString, avName, avArray, avDictionary, avStream, avNullObj, avReference);
 
+  TPdfAttachmentList = class;
+
   TPdfAttachmentItem = class
   private
+    FList: TPdfAttachmentList;
+    FDocument: TPdfDocument;
     FDocHandle: FPDF_DOCUMENT;
     FHandle: FPDF_ATTACHMENT;
     { Borrowed from the owning TPdfAttachmentList's Document.Lock - not owned/freed here. }
     FLock: TCriticalSection;
-    constructor Create(ADocHandle: FPDF_DOCUMENT; AHandle: FPDF_ATTACHMENT; ALock: TCriticalSection);
+    constructor Create(AList: TPdfAttachmentList; AHandle: FPDF_ATTACHMENT);
   public
     function Name: String;
     function Description: String;
-    { MIME type (/Subtype). Read-only: PDFium has no API to set it. }
+    { MIME type (/Subtype); a value passed to SetSubtype takes precedence. }
     function Subtype: String; // from pdfium/~7250
+    { PDFium cannot write these two - they are kept on the owning TPdfDocument
+      and written by its next SaveToStream/SaveToFile. }
+    procedure SetSubtype(const AMimeType: String);
+    procedure SetAFRelationship(AValue: TPdfAFRelationship);
+    { The value passed to SetAFRelationship, otherwise the /AFRelationship
+      stored in the document; False if neither exists. }
+    function GetAFRelationship(out AValue: TPdfAFRelationship): Boolean;
+    { Language of the description ("pl" or "pl-PL" - ISO 639 + optional ISO
+      3166 code only, any case, see PDF_LANGUAGES), written on save as an ISO
+      32000 language escape in the description; the file name is used as
+      description if there is none. Language returns the canonical form. }
+    procedure SetLanguage(const AValue: String);
+    function Language: String;
     { Raw PDF date string (e.g. "D:20260910123456+02'00'"), '' if not set. Not parsed into a TDateTime. }
     function CreationDate: String;
     function ModDate: String;
@@ -58,6 +75,8 @@ type
   private
     FDocument: TPdfDocument;
     FItems: array of TPdfAttachmentItem;
+    FCos: TCosDocument;
+    function CosSnapshot: TCosDocument;
     function GetItem(AIndex: Integer): TPdfAttachmentItem;
   public type
     TEnumerator = specialize TPdfEnumerator<TPdfAttachmentItem>;
@@ -81,12 +100,29 @@ implementation
 
 { TPdfAttachmentItem }
 
-constructor TPdfAttachmentItem.Create(ADocHandle: FPDF_DOCUMENT; AHandle: FPDF_ATTACHMENT; ALock: TCriticalSection);
+constructor TPdfAttachmentItem.Create(AList: TPdfAttachmentList; AHandle: FPDF_ATTACHMENT);
 begin
   inherited Create;
-  FDocHandle := ADocHandle;
+  FList := AList;
+  FDocument := AList.Document;
+  FDocHandle := FDocument.Handle;
   FHandle := AHandle;
-  FLock := ALock;
+  FLock := FDocument.Lock;
+end;
+
+function TPdfAttachmentItem.GetAFRelationship(out AValue: TPdfAFRelationship): Boolean;
+var
+  meta: TPdfAFMetaItem;
+begin
+  AValue := afrUnspecified;
+  meta := FDocument.AttachmentMeta.Lookup(Name);
+  if (meta <> nil) and meta.HasRelationship then
+  begin
+    AValue := meta.Relationship;
+    Result := True;
+    exit;
+  end;
+  Result := CosFindAFRelationship(FList.CosSnapshot, Name, AValue);
 end;
 
 function TPdfAttachmentItem.Name: String;
@@ -131,15 +167,44 @@ end;
 
 function TPdfAttachmentItem.Description: String;
 begin
-  Result := GetStringValue(PDF_ATTACHMENT_KEY_DESC);
+  Result := String(PdfStripLanguageEscapes(UnicodeString(GetStringValue(PDF_ATTACHMENT_KEY_DESC))));
+end;
+
+procedure TPdfAttachmentItem.SetLanguage(const AValue: String);
+var
+  code: String;
+begin
+  code := PdfNormalizeLanguage(AValue);
+  if not ((Length(code) = 2) or ((Length(code) = 5) and (code[3] = '-'))) or (code[1] in ['0'..'9']) then
+    raise EPdfiumError.Create(Format('SetLanguage: "%s" is not a two-letter language code with an optional country ' +
+      '(e.g. "pl" or "pl-PL").', [AValue]));
+  FDocument.AttachmentMeta.Obtain(Name).Language := code;
+end;
+
+function TPdfAttachmentItem.Language: String;
+var
+  meta: TPdfAFMetaItem;
+begin
+  meta := FDocument.AttachmentMeta.Lookup(Name);
+  if (meta <> nil) and (meta.Language <> '') then
+    Result := meta.Language
+  else
+    Result := PdfLanguageFromEscapes(UnicodeString(GetStringValue(PDF_ATTACHMENT_KEY_DESC)));
 end;
 
 function TPdfAttachmentItem.Subtype: String;
 var
   neededBytes: LongWord;
   buffer: array of WideChar;
+  meta: TPdfAFMetaItem;
 begin
   Result := '';
+  meta := FDocument.AttachmentMeta.Lookup(Name);
+  if (meta <> nil) and (meta.MimeType <> '') then
+  begin
+    Result := meta.MimeType;
+    exit;
+  end;
   if not Assigned(FPDFAttachment_GetSubtype) then
     exit;
   FLock.Enter;
@@ -153,6 +218,22 @@ begin
   finally
     FLock.Leave;
   end;
+end;
+
+procedure TPdfAttachmentItem.SetSubtype(const AMimeType: String);
+begin
+  if (AMimeType = '') or (Pos('/', AMimeType) = 0) then
+    raise EPdfiumError.Create(Format('SetSubtype: "%s" is not a MIME type (e.g. "text/xml").', [AMimeType]));
+  FDocument.AttachmentMeta.Obtain(Name).MimeType := AMimeType;
+end;
+
+procedure TPdfAttachmentItem.SetAFRelationship(AValue: TPdfAFRelationship);
+var
+  meta: TPdfAFMetaItem;
+begin
+  meta := FDocument.AttachmentMeta.Obtain(Name);
+  meta.HasRelationship := True;
+  meta.Relationship := AValue;
 end;
 
 function TPdfAttachmentItem.CreationDate: String;
@@ -306,7 +387,7 @@ begin
     for i := 0 to n - 1 do
     begin
       itemHandle := FPDFDoc_GetAttachment(ADocument.Handle, i);
-      FItems[i] := TPdfAttachmentItem.Create(ADocument.Handle, itemHandle, ADocument.Lock);
+      FItems[i] := TPdfAttachmentItem.Create(Self, itemHandle);
     end;
   finally
     FDocument.Lock.Leave;
@@ -319,7 +400,17 @@ var
 begin
   for i := 0 to High(FItems) do
     FItems[i].Free;
+  FCos.Free;
   inherited Destroy;
+end;
+
+{ Lazily created COS copy of the document, shared by all items for reading
+  what PDFium cannot (e.g. /AFRelationship). }
+function TPdfAttachmentList.CosSnapshot: TCosDocument;
+begin
+  if FCos = nil then
+    FCos := FDocument.CreateCosDocument;
+  Result := FCos;
 end;
 
 function TPdfAttachmentList.Count: Integer;
@@ -357,6 +448,7 @@ end;
 function TPdfAttachmentList.Add(const AName: String): TPdfAttachmentItem;
 var
   itemHandle: FPDF_ATTACHMENT;
+  meta: TPdfAFMetaItem;
 begin
   if AName = '' then
     raise EPdfiumError.Create('Add: AName must not be empty.');
@@ -370,7 +462,16 @@ begin
   end;
   if itemHandle = nil then
     raise EPdfiumError.Create(Format('Add: could not add attachment "%s".', [AName]));
-  Result := TPdfAttachmentItem.Create(FDocument.Handle, itemHandle, FDocument.Lock);
+  FreeAndNil(FCos);
+  Result := TPdfAttachmentItem.Create(Self, itemHandle);
+  meta := FDocument.AttachmentMeta.Lookup(AName);
+  if meta <> nil then
+  begin
+    meta.Deleted := False;
+    meta.HasRelationship := False;
+    meta.MimeType := '';
+    meta.Language := '';
+  end;
   SetLength(FItems, Length(FItems) + 1);
   FItems[High(FItems)] := Result;
 end;
@@ -379,9 +480,15 @@ procedure TPdfAttachmentList.Delete(AIndex: Integer);
 var
   i: Integer;
   ok: FPDF_BOOL;
+  meta: TPdfAFMetaItem;
 begin
   if (AIndex < 0) or (AIndex >= Length(FItems)) then
     raise EPdfiumError.Create(Format('Delete: attachment index %d is out of range (0..%d).', [AIndex, Length(FItems) - 1]));
+  meta := FDocument.AttachmentMeta.Obtain(FItems[AIndex].Name);
+  meta.Deleted := True;
+  meta.HasRelationship := False;
+  meta.MimeType := '';
+  meta.Language := '';
   FDocument.Lock.Enter;
   try
     ok := FPDFDoc_DeleteAttachment(FDocument.Handle, AIndex);
@@ -390,6 +497,7 @@ begin
   end;
   if ok = 0 then
     raise EPdfiumError.Create(Format('Delete: could not delete attachment at index %d.', [AIndex]));
+  FreeAndNil(FCos);
   FItems[AIndex].Free;
   for i := AIndex to High(FItems) - 1 do
     FItems[i] := FItems[i + 1];

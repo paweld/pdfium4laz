@@ -1,0 +1,62 @@
+object DocInfoF: TDocInfoF
+  Left = 274
+  Height = 560
+  Top = 250
+  Width = 720
+  Caption = 'Pdfium4Laz Viewer - Document information'
+  ClientHeight = 560
+  ClientWidth = 720
+  KeyPreview = True
+  Position = poOwnerFormCenter
+  LCLVersion = '5.99.0.0'
+  OnKeyDown = FormKeyDown
+  object Panel1: TPanel
+    Left = 0
+    Height = 45
+    Top = 515
+    Width = 720
+    Align = alBottom
+    BevelOuter = bvNone
+    ClientHeight = 45
+    ClientWidth = 720
+    TabOrder = 0
+    object bClose: TButton
+      AnchorSideRight.Control = Panel1
+      AnchorSideRight.Side = asrBottom
+      AnchorSideBottom.Control = Panel1
+      AnchorSideBottom.Side = asrBottom
+      Left = 637
+      Height = 25
+      Top = 12
+      Width = 75
+      Anchors = [akRight, akBottom]
+      BorderSpacing.Top = 8
+      BorderSpacing.Right = 8
+      BorderSpacing.Bottom = 8
+      Caption = 'Close'
+      TabOrder = 0
+      OnClick = bCloseClick
+    end
+  end
+  object lvInfo: TListView
+    Left = 0
+    Height = 515
+    Top = 0
+    Width = 720
+    Align = alClient
+    Columns = <
+      item
+        Caption = 'Property'
+        Width = 190
+      end
+      item
+        AutoSize = True
+        Caption = 'Value'
+        Width = 520
+      end>
+    ReadOnly = True
+    RowSelect = True
+    TabOrder = 1
+    ViewStyle = vsReport
+  end
+end

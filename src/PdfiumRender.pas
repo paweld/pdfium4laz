@@ -35,7 +35,8 @@ procedure CompositeImagePixels(ADestBitmap: TBitmap; ADestRect: TRect; ASrcBitma
 
 implementation
 
-function PdfiumBitmapToTBitmap(AFpdfBitmap: FPDF_BITMAP): TBitmap;
+{ Fallback for widgetsets whose pf32bit bitmaps are not 32 bits per pixel. }
+function PdfiumBitmapViaIntfImage(AFpdfBitmap: FPDF_BITMAP): TBitmap;
 var
   w, h, stride, fmt, x, y: Integer;
   srcBuf: PByte;
@@ -91,6 +92,115 @@ begin
     Result.LoadFromIntfImage(intfImg);
   finally
     intfImg.Free;
+  end;
+end;
+
+function ChannelByte(const ADesc: TRawImageDescription; AShift: Byte): Integer;
+begin
+  Result := AShift div 8;
+  if ADesc.ByteOrder = riboMSBFirst then
+    Result := 3 - Result;
+end;
+
+{ Writes the pixels straight into a pf32bit bitmap created with SetSize -
+  LoadFromIntfImage would let gtk3 report a fully opaque image as pf24bit. }
+function PdfiumBitmapToTBitmap(AFpdfBitmap: FPDF_BITMAP): TBitmap;
+var
+  w, h, stride, fmt, x, y, row: Integer;
+  srcBuf, srcRow, dstRow, src, dst: PByte;
+  desc: TRawImageDescription;
+  ri, gi, bi, ai: Integer;
+  r, g, b, a: Byte;
+  fastCopy: Boolean;
+  img: TRawImage;
+begin
+  w := FPDFBitmap_GetWidth(AFpdfBitmap);
+  h := FPDFBitmap_GetHeight(AFpdfBitmap);
+  stride := FPDFBitmap_GetStride(AFpdfBitmap);
+  fmt := FPDFBitmap_GetFormat(AFpdfBitmap);
+  srcBuf := PByte(FPDFBitmap_GetBuffer(AFpdfBitmap));
+  Result := TBitmap.Create;
+  try
+    Result.PixelFormat := pf32bit;
+    Result.SetSize(w, h);
+    desc := Result.RawImage.Description;
+    if (desc.BitsPerPixel <> 32) or (desc.Format <> ricfRGBA) or (Result.RawImage.Data = nil) then
+    begin
+      FreeAndNil(Result);
+      Result := PdfiumBitmapViaIntfImage(AFpdfBitmap);
+      exit;
+    end;
+    ri := ChannelByte(desc, desc.RedShift);
+    gi := ChannelByte(desc, desc.GreenShift);
+    bi := ChannelByte(desc, desc.BlueShift);
+    if desc.AlphaPrec > 0 then
+      ai := ChannelByte(desc, desc.AlphaShift)
+    else
+      ai := 6 - ri - gi - bi;
+    fastCopy := (bi = 0) and (gi = 1) and (ri = 2) and (ai = 3) and ((fmt = FPDFBitmap_BGRA) or (fmt = FPDFBitmap_BGRx));
+    Result.BeginUpdate(False);
+    try
+      img := Result.RawImage;
+      for y := 0 to h - 1 do
+      begin
+        if desc.LineOrder = riloBottomToTop then
+          row := h - 1 - y
+        else
+          row := y;
+        srcRow := srcBuf + y * stride;
+        dstRow := img.GetLineStart(row);
+        if fastCopy then
+        begin
+          Move(srcRow^, dstRow^, w * 4);
+          if fmt = FPDFBitmap_BGRx then
+          begin
+            for x := 0 to w - 1 do
+              dstRow[x * 4 + 3] := 255;
+          end;
+          continue;
+        end;
+        for x := 0 to w - 1 do
+        begin
+          case fmt of
+            FPDFBitmap_Gray:
+              begin
+                src := srcRow + x;
+                b := src[0];
+                g := src[0];
+                r := src[0];
+                a := 255;
+              end;
+            FPDFBitmap_BGR:
+              begin
+                src := srcRow + x * 3;
+                b := src[0];
+                g := src[1];
+                r := src[2];
+                a := 255;
+              end;
+          else
+            src := srcRow + x * 4;
+            b := src[0];
+            g := src[1];
+            r := src[2];
+            if fmt = FPDFBitmap_BGRA then
+              a := src[3]
+            else
+              a := 255;
+          end;
+          dst := dstRow + x * 4;
+          dst[ri] := r;
+          dst[gi] := g;
+          dst[bi] := b;
+          dst[ai] := a;
+        end;
+      end;
+    finally
+      Result.EndUpdate(False);
+    end;
+  except
+    Result.Free;
+    raise;
   end;
 end;
 

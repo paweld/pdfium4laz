@@ -5,16 +5,20 @@ unit PdfiumMerge;
 interface
 
 uses
-  Classes, SysUtils, base64, PdfiumLib, PdfiumCore;
+  Classes, SysUtils, base64, PdfiumLib, PdfiumCore, PdfiumPdfA;
 
-procedure PdfMergeStreams(const ASources: array of TStream; ADest: TStream);
-procedure PdfMergeFiles(const ASourceFiles: array of String; const AOutputFile: String);
+{ AConformance other than pdfaNone: every source must be PDF/A-3 of at least
+  that level (EPdfiumError otherwise) and the result is written with that
+  level, keeping the structure tree, outlines, embedded files and the first
+  source's XMP/output intent. }
+procedure PdfMergeStreams(const ASources: array of TStream; ADest: TStream; AConformance: TPdfA3Conformance = pdfaNone);
+procedure PdfMergeFiles(const ASourceFiles: array of String; const AOutputFile: String; AConformance: TPdfA3Conformance = pdfaNone);
 
-procedure PdfSplitToStream(ASource: TStream; const APages: array of Integer; ADest: TStream); overload;
-procedure PdfSplitToStream(ASource: TStream; AFirstPage, ALastPage: Integer; ADest: TStream); overload;
+procedure PdfSplitToStream(ASource: TStream; const APages: array of Integer; ADest: TStream; AConformance: TPdfA3Conformance = pdfaNone); overload;
+procedure PdfSplitToStream(ASource: TStream; AFirstPage, ALastPage: Integer; ADest: TStream; AConformance: TPdfA3Conformance = pdfaNone); overload;
 
-procedure PdfSplitPages(const ASourceFile: String; const AOutputDir: String; const APages: array of Integer); overload;
-procedure PdfSplitRange(const ASourceFile: String; const AOutputFile: String; AFirstPage, ALastPage: Integer); overload;
+procedure PdfSplitPages(const ASourceFile: String; const AOutputDir: String; const APages: array of Integer; AConformance: TPdfA3Conformance = pdfaNone); overload;
+procedure PdfSplitRange(const ASourceFile: String; const AOutputFile: String; AFirstPage, ALastPage: Integer; AConformance: TPdfA3Conformance = pdfaNone); overload;
 
 implementation
 
@@ -91,8 +95,67 @@ begin
     raise EPdfiumError.Create('Could not save the resulting document.');
 end;
 
-procedure PdfMergeStreams(const ASources: array of TStream; ADest: TStream);
+function LoadPdfA3Source(ASource: TStream; const AContext: String; ALevel: TPdfA3Conformance): TCosDocument;
 var
+  doc: TPdfDocument;
+  reason: String;
+  level: TPdfA3Conformance;
+begin
+  doc := TPdfDocument.Create;
+  try
+    doc.LoadFromStream(ASource);
+    level := doc.PdfA3Conformance(reason);
+    if level = pdfaNone then
+      raise EPdfiumError.Create(Format('%s is not PDF/A-3 - %s.', [AContext, reason]));
+    if level < ALevel then
+      raise EPdfiumError.Create(Format('%s is %s, lower than the requested %s.', [AContext, PDFA3_CONFORMANCE_NAMES[level],
+        PDFA3_CONFORMANCE_NAMES[ALevel]]));
+    Result := doc.CreateCosDocument;
+  finally
+    doc.Free;
+  end;
+end;
+
+procedure PdfMergeStreamsPdfA3(const ASources: array of TStream; ADest: TStream; ALevel: TPdfA3Conformance);
+var
+  docs: array of TCosDocument;
+  i: Integer;
+begin
+  SetLength(docs, Length(ASources));
+  try
+    for i := 0 to High(ASources) do
+      docs[i] := LoadPdfA3Source(ASources[i], Format('PdfMergeStreams: source %d', [i]), ALevel);
+    CosMerge(docs[0], docs[1..High(docs)]);
+    docs[0].Version := '1.7';
+    CosApplyPdfA3(docs[0], nil, Now, ALevel);
+    docs[0].SaveToStream(ADest);
+  finally
+    for i := 0 to High(docs) do
+      docs[i].Free;
+  end;
+end;
+
+procedure PdfSplitToStreamPdfA3(ASource: TStream; const APages: array of Integer; ADest: TStream; ALevel: TPdfA3Conformance);
+var
+  doc: TCosDocument;
+  excluded: TBits;
+begin
+  doc := LoadPdfA3Source(ASource, 'PdfSplitToStream: the source', ALevel);
+  excluded := TBits.Create;
+  try
+    CosSplit(doc, APages, excluded);
+    doc.Version := '1.7';
+    CosApplyPdfA3(doc, nil, Now, ALevel);
+    doc.SaveToStream(ADest, excluded);
+  finally
+    excluded.Free;
+    doc.Free;
+  end;
+end;
+
+procedure PdfMergeStreams(const ASources: array of TStream; ADest: TStream; AConformance: TPdfA3Conformance);
+var
+  ms: TMemoryStream;
   destDoc: TPdfDocument;
   srcDoc: TPdfDocument;
   i, insertAt: Integer;
@@ -101,6 +164,11 @@ begin
   PdfiumEnsureInitialized;
   if Length(ASources) = 0 then
     raise EPdfiumError.Create('PdfMergeStreams: ASources must not be empty.');
+  if AConformance <> pdfaNone then
+  begin
+    PdfMergeStreamsPdfA3(ASources, ADest, AConformance);
+    exit;
+  end;
   { The first source doubles as the growing destination document - it already
     is a real loaded FPDF_DOCUMENT, sidestepping FPDF_CreateNewDocument. }
   destDoc := TPdfDocument.Create;
@@ -125,13 +193,19 @@ begin
         srcDoc.Free;
       end;
     end;
-    SaveDocumentToStream(destDoc.Handle, ADest);
+    ms := TMemoryStream.Create;
+    try
+      SaveDocumentToStream(destDoc.Handle, ms);
+      PdfCopyWithoutPdfAIdentification(ms, ADest);
+    finally
+      ms.Free;
+    end;
   finally
     destDoc.Free;
   end;
 end;
 
-procedure PdfMergeFiles(const ASourceFiles: array of String; const AOutputFile: String);
+procedure PdfMergeFiles(const ASourceFiles: array of String; const AOutputFile: String; AConformance: TPdfA3Conformance);
 var
   streams: array of TStream;
   destStream: TFileStream;
@@ -145,7 +219,7 @@ begin
       streams[i] := TFileStream.Create(ASourceFiles[i], fmOpenRead or fmShareDenyWrite);
     destStream := TFileStream.Create(AOutputFile, fmCreate);
     try
-      PdfMergeStreams(streams, destStream);
+      PdfMergeStreams(streams, destStream, AConformance);
     finally
       destStream.Free;
     end;
@@ -155,7 +229,7 @@ begin
   end;
 end;
 
-procedure PdfSplitToStream(ASource: TStream; const APages: array of Integer; ADest: TStream);
+procedure PdfSplitToStream(ASource: TStream; const APages: array of Integer; ADest: TStream; AConformance: TPdfA3Conformance);
 var
   shellDoc: FPDF_DOCUMENT;
   srcDoc: TPdfDocument;
@@ -166,6 +240,11 @@ begin
   PdfiumEnsureInitialized;
   if Length(APages) = 0 then
     raise EPdfiumError.Create('PdfSplitToStream: APages must not be empty.');
+  if AConformance <> pdfaNone then
+  begin
+    PdfSplitToStreamPdfA3(ASource, APages, ADest, AConformance);
+    exit;
+  end;
   SetLength(indices, Length(APages));
   for i := 0 to High(APages) do
     indices[i] := APages[i];
@@ -205,7 +284,7 @@ begin
   end;
 end;
 
-procedure PdfSplitToStream(ASource: TStream; AFirstPage, ALastPage: Integer; ADest: TStream);
+procedure PdfSplitToStream(ASource: TStream; AFirstPage, ALastPage: Integer; ADest: TStream; AConformance: TPdfA3Conformance);
 var
   indices: array of Integer;
   i, n: Integer;
@@ -216,10 +295,10 @@ begin
   SetLength(indices, n);
   for i := 0 to n - 1 do
     indices[i] := AFirstPage + i;
-  PdfSplitToStream(ASource, indices, ADest);
+  PdfSplitToStream(ASource, indices, ADest, AConformance);
 end;
 
-procedure PdfSplitPages(const ASourceFile: String; const AOutputDir: String; const APages: array of Integer);
+procedure PdfSplitPages(const ASourceFile: String; const AOutputDir: String; const APages: array of Integer; AConformance: TPdfA3Conformance);
 var
   srcStream: TFileStream;
   destStream: TFileStream;
@@ -234,7 +313,7 @@ begin
       destStream := TFileStream.Create(outPath, fmCreate);
       try
         srcStream.Position := 0;
-        PdfSplitToStream(srcStream, [APages[i]], destStream);
+        PdfSplitToStream(srcStream, [APages[i]], destStream, AConformance);
       finally
         destStream.Free;
       end;
@@ -244,7 +323,7 @@ begin
   end;
 end;
 
-procedure PdfSplitRange(const ASourceFile: String; const AOutputFile: String; AFirstPage, ALastPage: Integer);
+procedure PdfSplitRange(const ASourceFile: String; const AOutputFile: String; AFirstPage, ALastPage: Integer; AConformance: TPdfA3Conformance);
 var
   srcStream, destStream: TFileStream;
 begin
@@ -252,7 +331,7 @@ begin
   try
     destStream := TFileStream.Create(AOutputFile, fmCreate);
     try
-      PdfSplitToStream(srcStream, AFirstPage, ALastPage, destStream);
+      PdfSplitToStream(srcStream, AFirstPage, ALastPage, destStream, AConformance);
     finally
       destStream.Free;
     end;

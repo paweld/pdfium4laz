@@ -337,6 +337,7 @@ var
   FPDF_GetPageLabel: function(document: FPDF_DOCUMENT; page_index: Integer; buffer: Pointer; buflen: FPDF_ULONG): FPDF_ULONG; cdecl;
 
   FPDFCatalog_GetLanguage: function(document: FPDF_DOCUMENT; buffer: Pointer; buflen: FPDF_ULONG): FPDF_ULONG; cdecl;
+  FPDFCatalog_SetLanguage: function(document: FPDF_DOCUMENT; language: PWideChar): FPDF_BOOL; cdecl;
 
   FPDF_GetFormType: function(document: FPDF_DOCUMENT): Integer; cdecl;
 
@@ -593,6 +594,7 @@ begin
   BindProc('FPDF_GetPageLabel', Pointer(FPDF_GetPageLabel));
 
   BindOptionalProc('FPDFCatalog_GetLanguage', Pointer(FPDFCatalog_GetLanguage));
+  BindOptionalProc('FPDFCatalog_SetLanguage', Pointer(FPDFCatalog_SetLanguage));
 
   BindProc('FPDF_GetFormType', Pointer(FPDF_GetFormType));
 
@@ -711,6 +713,7 @@ begin
   Pointer(FPDF_GetPageLabel) := nil;
 
   Pointer(FPDFCatalog_GetLanguage) := nil;
+  Pointer(FPDFCatalog_SetLanguage) := nil;
 
   Pointer(FPDF_GetFormType) := nil;
 
