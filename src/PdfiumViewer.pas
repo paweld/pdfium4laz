@@ -1,12 +1,13 @@
 unit PdfiumViewer;
 
 {$mode objfpc}{$H+}{$inline on}
+{$modeswitch advancedrecords}
 
 interface
 
 uses
   Classes, SysUtils, Types, LCLType, LCLIntf, Controls, Forms, Graphics, Clipbrd, SyncObjs, ExtCtrls,
-  IntfGraphics, LResources,
+  IntfGraphics, LResources, fgl,
   PdfiumLib, PdfiumCore, PdfiumText, PdfiumLinks, PdfiumBookmarks, PdfiumRender;
 
 const
@@ -18,6 +19,7 @@ const
   DEFAULT_SELECTION_COLOR = clHighlight;
   DEFAULT_SELECTION_ALPHA = 110; // 0..255 (0 = invisible, 255 = opaque)
   SELECTION_SIDE_MARGIN_PX = 2;  // left/right/bottom only - top already sits at the ascender
+  DEFAULT_PAGE_GAP = 8;
 
 type
   TPdfLinkClickEvent = procedure(Sender: TObject; const ALink: TPdfLink) of object;
@@ -26,8 +28,20 @@ type
 
   TPdfRenderReadyEvent = procedure(ABitmap: TBitmap; APageIndex: Integer; AZoom: Double; APixelW, APixelH: Integer; const AScheme: TPdfColorScheme) of object;
 
-  { Only the most recently requested job matters - an in-flight request can
-    be superseded at any time by a newer RequestRender call. }
+  TPdfRenderJob = record
+    PageIndex: Integer;
+    Width: Integer;
+    Height: Integer;
+    Zoom: Double;
+    Scheme: TPdfColorScheme;
+    class operator = (const A, B: TPdfRenderJob): Boolean;
+  end;
+
+  TPdfRenderJobList = specialize TFPGList<TPdfRenderJob>;
+
+  { Jobs run in list order. Every RequestRender/RequestRenders call replaces
+    all jobs not yet started; a job already rendering is never interrupted
+    and is not queued again. }
   TPdfRenderWorker = class(TThread)
   private
     FDocHandle: FPDF_DOCUMENT;
@@ -35,10 +49,10 @@ type
     FPdfLock: TCriticalSection;
     FLock: TCriticalSection;
     FEvent: TSimpleEvent;
-    FHasJob: Boolean;
-    FJobPage, FJobW, FJobH: Integer;
-    FJobZoom: Double;
-    FJobScheme: TPdfColorScheme;
+    FJobs: TPdfRenderJobList;
+    FCurrentJob: TPdfRenderJob;
+    FHasCurrentJob: Boolean;
+    FGeneration: Integer;
     FOnReady: TPdfRenderReadyEvent;
     FConvertSource: FPDF_BITMAP;
     FConvertResult: TBitmap;
@@ -51,12 +65,16 @@ type
     FCompositeInvert: Boolean;
     procedure DoConvertBitmap;
     procedure DoCompositeCurrentImage;
+    procedure RenderJob(const AJob: TPdfRenderJob; AGeneration: Integer);
   protected
     procedure Execute; override;
   public
     constructor Create(ADocHandle: FPDF_DOCUMENT; APdfLock: TCriticalSection; AOnReady: TPdfRenderReadyEvent);
     destructor Destroy; override;
     procedure RequestRender(APageIndex, AWidth, AHeight: Integer; AZoom: Double; const AScheme: TPdfColorScheme);
+    procedure RequestRenders(const AJobs: array of TPdfRenderJob);
+    // Results of jobs started before this call are dropped (main thread only).
+    procedure DiscardRenders;
   end;
 
   { Tallest ascent/descent for a given font size anywhere on the page - gives
@@ -68,7 +86,105 @@ type
     MaxDescent: Double;
   end;
 
+  // CharIndex = MaxInt stands for the end of the page.
+  TPdfTextPos = record
+    PageIndex: Integer;
+    CharIndex: Integer;
+  end;
+
+  TPdfTextPageItem = class
+  private
+    FPageIndex: Integer;
+    FPage: TPdfPage;
+    FTextPage: TPdfTextPage;
+    FCharCount: Integer;
+    FLineMetrics: array of TPdfLineMetric;
+    procedure BuildLineMetrics;
+    function LineMetricFor(AFontSize: Double; out AAscent, ADescent: Double): Boolean;
+  public
+    destructor Destroy; override;
+  end;
+
+  TPdfTextPageItemList = specialize TFPGObjectList<TPdfTextPageItem>;
+  TPdfPageTextMap = specialize TFPGMap<Integer, String>;
+
   TPdfZoomMode = (zmManual, zmFitWidth, zmFitHeight, zmFitPage);
+  TPdfViewMode = (vmSinglePage, vmContinuous);
+
+  TPdfIntegerList = specialize TFPGList<Integer>;
+  TPdfDoubleList = specialize TFPGList<Double>;
+
+  // Pixel geometry of the continuous view: pages stacked top to bottom, centered on the widest one.
+  TPdfContinuousGeometry = class
+  private
+    FPageWidthsPt: TPdfDoubleList;
+    FPageHeightsPt: TPdfDoubleList;
+    FLefts: TPdfIntegerList;
+    FTops: TPdfIntegerList;
+    FWidths: TPdfIntegerList;
+    FHeights: TPdfIntegerList;
+    FContentWidth: Integer;
+    FContentHeight: Integer;
+    function IndexAtOrAbove(AY: Integer): Integer;
+  public
+    constructor Create;
+    destructor Destroy; override;
+    procedure ClearPageSizes;
+    procedure AddPageSize(AWidth, AHeight: Double);
+    procedure Build(AScale: Double; AGap: Integer);
+    function PageCount: Integer;
+    function PageWidthPt(APageIndex: Integer): Double;
+    function PageHeightPt(APageIndex: Integer): Double;
+    function MaxPageWidthPt: Double;
+    function MaxPageHeightPt: Double;
+    function TotalPageHeightPt: Double;
+    function PageRect(APageIndex: Integer): TRect;
+    // -1 when the point is in a gap or outside every page.
+    function PageAt(AX, AY: Integer): Integer;
+    // The page at AY, or the one just above when AY falls into a gap.
+    function PageNearY(AY: Integer): Integer;
+    function VisibleRange(ATop, AHeight: Integer; out AFirst, ALast: Integer): Boolean;
+    function MostVisiblePage(ATop, AHeight: Integer): Integer;
+    // Native scrollbar range for AExtent pixels; AScale maps scrollbar positions back to pixels.
+    class function ScrollRange(AExtent, AViewportExtent: Integer; out AScale: Double): Integer;
+    property ContentWidth: Integer read FContentWidth;
+    property ContentHeight: Integer read FContentHeight;
+  end;
+
+  TPdfViewer = class;
+
+  // Page placement, page bitmaps and scrolling for one view mode of TPdfViewer.
+  TPdfViewLayout = class
+  protected
+    FViewer: TPdfViewer;
+  public
+    constructor Create(AViewer: TPdfViewer);
+    procedure Activate; virtual;
+    procedure Deactivate; virtual;
+    procedure Clear; virtual; abstract;
+    procedure UpdateLayout; virtual; abstract;
+    function Paint(ACanvas: TCanvas): Boolean; virtual; abstract;
+    procedure PageIndexChanged; virtual; abstract;
+    procedure PageReselected; virtual;
+    procedure KeyDown(var AKey: Word; AShift: TShiftState); virtual;
+    procedure ScrollToPageY(APageIndex, APixelY: Integer); virtual; abstract;
+    // False lets TScrollBox scroll its child controls as usual.
+    function HandleScroll: Boolean; virtual;
+    // -1 when no page is under the point (paint box coordinates).
+    function PageAtPoint(AX, AY: Integer): Integer; virtual; abstract;
+    function PageOrigin(APageIndex: Integer): TPoint; virtual; abstract;
+    // Screen pixels per PDF point of a page as laid out.
+    function PageScale(APageIndex: Integer): Double; virtual;
+    function FitZoom(AMode: TPdfZoomMode; out AZoom: Double): Boolean; virtual; abstract;
+    function SelectionSourceBitmap(APageIndex: Integer): TBitmap; virtual; abstract;
+    procedure RenderReady(ABitmap: TBitmap; APageIndex: Integer; AZoom: Double; APixelW, APixelH: Integer;
+      const AScheme: TPdfColorScheme); virtual; abstract;
+    procedure InvalidateRenders; virtual; abstract;
+    function VisiblePages(out AFirst, ALast: Integer): Boolean; virtual;
+    // Page at or above AY (paint box coordinates); APosition: -1 above it, 0 within its height, 1 below it.
+    function PageNearY(AY: Integer; out APosition: Integer): Integer; virtual;
+    procedure ScrollContentBy(ADX, ADY: Integer); virtual;
+  end;
 
   TPdfViewer = class(TScrollBox)
   private
@@ -78,6 +194,7 @@ type
     FZoomMin: Double;
     FZoomMax: Double;
     FZoomMode: TPdfZoomMode;
+    FResizing: Boolean;
     FPageBorderColor: TColor;
     FPageShadowColor: TColor;
     FBackgroundColor: TColor;
@@ -86,6 +203,8 @@ type
     FAllowTextSelection: Boolean;
     FCenterHorizontally: Boolean;
     FCenterVertically: Boolean;
+    FPageGap: Integer;
+    FViewMode: TPdfViewMode;
     FOnPageChanged: TNotifyEvent;
     FOnZoomChanged: TNotifyEvent;
     FOnTextSelected: TNotifyEvent;
@@ -99,24 +218,20 @@ type
 
     FPaintBox: TPaintBox;
     FWorker: TPdfRenderWorker;
-    FCachedBitmap: TBitmap;
-    FCachedPageIndex: Integer;
-    FCachedZoom: Double;
-    FCachedPixelW, FCachedPixelH: Integer;
-    FCachedScheme: TPdfColorScheme;
+    FLayout: TPdfViewLayout;
 
+    FLinkPage: TPdfPage;
     FLinkList: TPdfLinkList;
     FLinkListPageIndex: Integer;
     FHoveredLinkIndex: Integer;
 
-    FTextPage: TPdfTextPage;
-    FTextPageIndex: Integer;
-    FLineMetrics: array of TPdfLineMetric;
-    FSelection: TPdfSelection;
-    FSelectionAnchor: Integer;
+    FTextPages: TPdfTextPageItemList;
+    FPageTexts: TPdfPageTextMap;
+    FSelAnchor: TPdfTextPos;
+    FSelFocus: TPdfTextPos;
     FSelecting: Boolean;
-    FShownStart: Integer;
-    FShownCount: Integer;
+    FAutoScrollTimer: TTimer;
+    FLastMouse: TPoint;
     FLastRedraw: QWord;
     FLastHitTest: QWord;
     FLastClickTime: QWord;
@@ -127,6 +242,10 @@ type
     procedure SetZoom(AValue: Double);
     procedure SetCenterHorizontally(AValue: Boolean);
     procedure SetCenterVertically(AValue: Boolean);
+    procedure SetViewMode(AValue: TPdfViewMode);
+    procedure SetPageGap(AValue: Integer);
+    procedure ApplyViewMode;
+    procedure ApplyZoomMode;
     procedure SetBackgroundColor(AValue: TColor);
     procedure SetPageBorderColor(AValue: TColor);
     procedure SetPageShadowColor(AValue: TColor);
@@ -141,18 +260,23 @@ type
     procedure SetInvertImageColors(AValue: Boolean);
     function GetSelectedText: String;
     function CurrentPixelSize(out APixelW, APixelH: Integer): Boolean;
-    procedure RequestRenderIfNeeded;
     procedure HandleRenderReady(ABitmap: TBitmap; APageIndex: Integer; AZoom: Double; APixelW, APixelH: Integer; const AScheme: TPdfColorScheme);
-    function EnsureTextPageForCurrentPage: TPdfTextPage;
-    function EnsureLinksForCurrentPage: TPdfLinkList;
-    function LinkIndexAtPoint(APdfX, APdfY: Double): Integer;
-    procedure BuildLineMetrics;
-    function LineMetricFor(AFontSize: Double; out AAscent, ADescent: Double): Boolean;
+    function FindTextPage(APageIndex: Integer): TPdfTextPageItem;
+    function EnsureTextPage(APageIndex: Integer): TPdfTextPageItem;
+    procedure TrimTextPages;
+    function PageText(APageIndex: Integer): String;
+    function EnsureLinks(APageIndex: Integer): TPdfLinkList;
+    function LinkIndexAtPoint(APageIndex: Integer; APdfX, APdfY: Double): Integer;
+    function HasSelection: Boolean;
+    procedure OrderedSelection(out AStart, AEnd: TPdfTextPos);
+    function SelectionRangeOnPage(APageIndex, ACharCount: Integer; out AStart, ACount: Integer): Boolean;
+    procedure SelectWordOrLine(AItem: TPdfTextPageItem; ACharIndex: Integer; ALine: Boolean);
     procedure ExtendSelectionTo(AX, AY: Integer; AForce: Boolean);
-    function DeviceToPagePoint(AX, AY: Integer; out APdfX, APdfY: Double): Boolean;
+    procedure AutoScrollTimerTick(Sender: TObject);
+    function DeviceToPagePoint(APageIndex, AX, AY: Integer; out APdfX, APdfY: Double): Boolean;
     function DPIScale: Double;
+    procedure DrawPageSelection(AItem: TPdfTextPageItem; ASource: TBitmap; AStart, ACount: Integer);
     procedure DrawSelectionHighlight;
-    procedure UpdatePaintBoxSize;
     procedure PaintBoxPaint(Sender: TObject);
     procedure PaintBoxMouseDown(Sender: TObject; Button: TMouseButton; Shift: TShiftState; X, Y: Integer);
     procedure PaintBoxMouseMove(Sender: TObject; Shift: TShiftState; X, Y: Integer);
@@ -161,12 +285,14 @@ type
   protected
     procedure KeyDown(var Key: Word; Shift: TShiftState); override;
     procedure Resize; override;
+    procedure Loaded; override;
     procedure SetCursor(Value: TCursor); override;
     { Hidden - setting the inherited Color directly would desync it from FBackgroundColor. }
     property Color;
   public
     constructor Create(AOwner: TComponent); override;
     destructor Destroy; override;
+    procedure ScrollBy(DeltaX, DeltaY: Integer); override;
 
     procedure ZoomToFitWidth;
     procedure ZoomToFitHeight;
@@ -191,7 +317,8 @@ type
       string's - never derive these via Pos on ExtractAllText. }
     procedure SelectTextRange(AStartIndex, ACount: Integer);
 
-    function PageRectToClient(const APdfRect: TRectF): TRect;
+    function PageRectToClient(const APdfRect: TRectF): TRect; overload;
+    function PageRectToClient(APageIndex: Integer; const APdfRect: TRectF): TRect; overload;
   public
     property ZoomMode: TPdfZoomMode read FZoomMode;
   published
@@ -225,6 +352,12 @@ type
     property InvertImageColors: Boolean read FColorScheme.InvertImages write SetInvertImageColors default False;
     property CenterHorizontally: Boolean read FCenterHorizontally write SetCenterHorizontally default False;
     property CenterVertically: Boolean read FCenterVertically write SetCenterVertically default False;
+    { Switching keeps the document, PageIndex, Zoom and ZoomMode (no refit, no
+      OnZoomChanged) and scrolls to the top of the current page; the selection
+      and rendered pages are dropped. }
+    property ViewMode: TPdfViewMode read FViewMode write SetViewMode default vmSinglePage;
+    // Space around and between pages in vmContinuous, in screen pixels.
+    property PageGap: Integer read FPageGap write SetPageGap default DEFAULT_PAGE_GAP;
     property SelectedText: String read GetSelectedText;
     property OnPageChanged: TNotifyEvent read FOnPageChanged write FOnPageChanged;
     property OnZoomChanged: TNotifyEvent read FOnZoomChanged write FOnZoomChanged;
@@ -251,22 +384,179 @@ type
   TRenderReadyNotifier = class
   private
     FWorker: TPdfRenderWorker;
+    FGeneration: Integer;
     FBitmap: TBitmap;
     FPageIndex: Integer;
     FZoom: Double;
     FPixelW, FPixelH: Integer;
     FScheme: TPdfColorScheme;
   public
-    constructor Create(AWorker: TPdfRenderWorker; ABitmap: TBitmap; APageIndex: Integer; AZoom: Double; APixelW, APixelH: Integer;
-      const AScheme: TPdfColorScheme);
+    constructor Create(AWorker: TPdfRenderWorker; AGeneration: Integer; ABitmap: TBitmap; APageIndex: Integer; AZoom: Double;
+      APixelW, APixelH: Integer; const AScheme: TPdfColorScheme);
     procedure Notify;
   end;
 
-constructor TRenderReadyNotifier.Create(AWorker: TPdfRenderWorker; ABitmap: TBitmap; APageIndex: Integer; AZoom: Double; APixelW, APixelH: Integer;
-  const AScheme: TPdfColorScheme);
+  TPdfSinglePageLayout = class(TPdfViewLayout)
+  private
+    FCachedBitmap: TBitmap;
+    FCachedPageIndex: Integer;
+    FCachedZoom: Double;
+    FCachedPixelW, FCachedPixelH: Integer;
+    FCachedScheme: TPdfColorScheme;
+    procedure RequestRenderIfNeeded;
+  public
+    constructor Create(AViewer: TPdfViewer);
+    destructor Destroy; override;
+    procedure Clear; override;
+    procedure UpdateLayout; override;
+    function Paint(ACanvas: TCanvas): Boolean; override;
+    procedure PageIndexChanged; override;
+    procedure ScrollToPageY(APageIndex, APixelY: Integer); override;
+    function PageAtPoint(AX, AY: Integer): Integer; override;
+    function PageOrigin(APageIndex: Integer): TPoint; override;
+    function PageScale(APageIndex: Integer): Double; override;
+    function FitZoom(AMode: TPdfZoomMode; out AZoom: Double): Boolean; override;
+    function SelectionSourceBitmap(APageIndex: Integer): TBitmap; override;
+    procedure RenderReady(ABitmap: TBitmap; APageIndex: Integer; AZoom: Double; APixelW, APixelH: Integer;
+      const AScheme: TPdfColorScheme); override;
+    procedure InvalidateRenders; override;
+  end;
+
+  TPdfPageBitmapItem = class
+  private
+    FPageIndex: Integer;
+    FBitmap: TBitmap;
+    FZoom: Double;
+    FPixelW, FPixelH: Integer;
+    FScheme: TPdfColorScheme;
+    FValid: Boolean;
+    FLastUsed: QWord;
+  public
+    destructor Destroy; override;
+  end;
+
+  TPdfPageBitmapList = specialize TFPGObjectList<TPdfPageBitmapItem>;
+
+  TPdfContinuousLayout = class(TPdfViewLayout)
+  private
+    FGeometry: TPdfContinuousGeometry;
+    FSizesLoaded: Boolean;
+    FBitmaps: TPdfPageBitmapList;
+    FLastRequest: TPdfRenderJobList;
+    FVScale, FHScale: Double;
+    FOffsetX, FOffsetY: Integer;
+    // Exact content offsets; a clamped native scrollbar position is much coarser.
+    FScrollX, FScrollY: Integer;
+    FLayoutViewW, FLayoutViewH: Integer;
+    FPageScale: Double;
+    FScrollingFromCode: Boolean;
+    FSavedHTracking, FSavedVTracking: Boolean;
+    function ScrollX: Integer;
+    function ScrollY: Integer;
+    procedure ClampScroll(var AX, AY: Integer);
+    procedure ScrollContentTo(AX, AY: Integer);
+    procedure PinPaintBox;
+    procedure EnsureSizes;
+    function ViewRect(APageIndex: Integer): TRect;
+    procedure RenderSize(APageIndex: Integer; out AWidth, AHeight: Integer);
+    function FindBitmap(APageIndex: Integer): TPdfPageBitmapItem;
+    function IsCurrent(AItem: TPdfPageBitmapItem): Boolean;
+    procedure RequestRenders(AFirst, ALast: Integer);
+    procedure TrimCache;
+    procedure UpdatePageFromScroll;
+  public
+    constructor Create(AViewer: TPdfViewer);
+    destructor Destroy; override;
+    procedure Activate; override;
+    procedure Deactivate; override;
+    procedure Clear; override;
+    procedure UpdateLayout; override;
+    function Paint(ACanvas: TCanvas): Boolean; override;
+    procedure PageIndexChanged; override;
+    procedure PageReselected; override;
+    procedure KeyDown(var AKey: Word; AShift: TShiftState); override;
+    procedure ScrollToPageY(APageIndex, APixelY: Integer); override;
+    function HandleScroll: Boolean; override;
+    function PageAtPoint(AX, AY: Integer): Integer; override;
+    function PageOrigin(APageIndex: Integer): TPoint; override;
+    function PageScale(APageIndex: Integer): Double; override;
+    function FitZoom(AMode: TPdfZoomMode; out AZoom: Double): Boolean; override;
+    function SelectionSourceBitmap(APageIndex: Integer): TBitmap; override;
+    procedure RenderReady(ABitmap: TBitmap; APageIndex: Integer; AZoom: Double; APixelW, APixelH: Integer;
+      const AScheme: TPdfColorScheme); override;
+    procedure InvalidateRenders; override;
+    function VisiblePages(out AFirst, ALast: Integer): Boolean; override;
+    function PageNearY(AY: Integer; out APosition: Integer): Integer; override;
+    procedure ScrollContentBy(ADX, ADY: Integer); override;
+  end;
+
+  TPaintBoxAccess = class(TPaintBox);
+
+const
+  // Windows' native scrollbar misbehaves far above this Range (see TPdfThumbnailPanel).
+  MAX_NATIVE_SCROLL_RANGE = 32000;
+  CONTINUOUS_CACHE_LIMIT_BYTES = 128 * 1024 * 1024;
+  KEY_SCROLL_STEP = 40;
+  AUTO_SCROLL_MS = 30;
+
+function TextPos(APageIndex, ACharIndex: Integer): TPdfTextPos;
+begin
+  Result.PageIndex := APageIndex;
+  Result.CharIndex := ACharIndex;
+end;
+
+// Full text of a page without keeping the page loaded (TPdfDocument.Pages keeps every page it loads).
+function LoadPageText(ADocument: TPdfDocument; APageIndex: Integer): String;
+var
+  page: FPDF_PAGE;
+  textPage: FPDF_TEXTPAGE;
+  count: Integer;
+  buffer: array of WideChar;
+begin
+  Result := '';
+  ADocument.Lock.Enter;
+  try
+    page := FPDF_LoadPage(ADocument.Handle, APageIndex);
+    if page = nil then
+      raise EPdfiumError.Create(Format('Could not load page %d of "%s"', [APageIndex, ADocument.FileName]));
+    try
+      textPage := FPDFText_LoadPage(page);
+      if textPage = nil then
+        raise EPdfiumError.Create(Format('Could not load the text of page %d of "%s"', [APageIndex, ADocument.FileName]));
+      try
+        count := FPDFText_CountChars(textPage);
+        if count <= 0 then
+          exit;
+        SetLength(buffer, count + 1);
+        FPDFText_GetText(textPage, 0, count, @buffer[0]);
+        Result := PWideChar(@buffer[0]);
+      finally
+        FPDFText_ClosePage(textPage);
+      end;
+    finally
+      FPDF_ClosePage(page);
+    end;
+  finally
+    ADocument.Lock.Leave;
+  end;
+end;
+
+// Lowers AScale so that neither side exceeds MAX_PIXEL_DIMENSION, keeping the aspect ratio.
+function FitRenderScale(AWidth, AHeight, AScale: Double): Double;
+begin
+  Result := AScale;
+  if AWidth * Result > MAX_PIXEL_DIMENSION then
+    Result := MAX_PIXEL_DIMENSION / AWidth;
+  if AHeight * Result > MAX_PIXEL_DIMENSION then
+    Result := MAX_PIXEL_DIMENSION / AHeight;
+end;
+
+constructor TRenderReadyNotifier.Create(AWorker: TPdfRenderWorker; AGeneration: Integer; ABitmap: TBitmap; APageIndex: Integer; AZoom: Double;
+  APixelW, APixelH: Integer; const AScheme: TPdfColorScheme);
 begin
   inherited Create;
   FWorker := AWorker;
+  FGeneration := AGeneration;
   FBitmap := ABitmap;
   FPageIndex := APageIndex;
   FZoom := AZoom;
@@ -277,7 +567,7 @@ end;
 
 procedure TRenderReadyNotifier.Notify;
 begin
-  if Assigned(FWorker.FOnReady) then
+  if Assigned(FWorker.FOnReady) and (FGeneration = FWorker.FGeneration) then
     FWorker.FOnReady(FBitmap, FPageIndex, FZoom, FPixelW, FPixelH, FScheme)
   else
     FBitmap.Free;
@@ -297,6 +587,12 @@ begin
   Result := (A.PathFillColor = B.PathFillColor) and (A.PathStrokeColor = B.PathStrokeColor) and
     (A.TextFillColor = B.TextFillColor) and (A.TextStrokeColor = B.TextStrokeColor) and
     (A.BackgroundColor = B.BackgroundColor);
+end;
+
+class operator TPdfRenderJob.= (const A, B: TPdfRenderJob): Boolean;
+begin
+  Result := (A.PageIndex = B.PageIndex) and (A.Width = B.Width) and (A.Height = B.Height) and
+    (Abs(A.Zoom - B.Zoom) < 1e-6) and ColorSchemeEquals(A.Scheme, B.Scheme);
 end;
 
 function ColorToArgb(AColor: TColor): FPDF_DWORD;
@@ -327,6 +623,7 @@ begin
   FOnReady := AOnReady;
   FLock := TCriticalSection.Create;
   FEvent := TSimpleEvent.Create;
+  FJobs := TPdfRenderJobList.Create;
   Start;
 end;
 
@@ -335,25 +632,49 @@ begin
   Terminate;
   FEvent.SetEvent;
   WaitFor;
+  FJobs.Free;
   FEvent.Free;
   FLock.Free;
   inherited Destroy;
 end;
 
 procedure TPdfRenderWorker.RequestRender(APageIndex, AWidth, AHeight: Integer; AZoom: Double; const AScheme: TPdfColorScheme);
+var
+  job: TPdfRenderJob;
+begin
+  job.PageIndex := APageIndex;
+  job.Width := AWidth;
+  job.Height := AHeight;
+  job.Zoom := AZoom;
+  job.Scheme := AScheme;
+  RequestRenders([job]);
+end;
+
+procedure TPdfRenderWorker.RequestRenders(const AJobs: array of TPdfRenderJob);
+var
+  i: Integer;
 begin
   FLock.Enter;
   try
-    FJobPage := APageIndex;
-    FJobW := AWidth;
-    FJobH := AHeight;
-    FJobZoom := AZoom;
-    FJobScheme := AScheme;
-    FHasJob := True;
+    FJobs.Clear;
+    for i := 0 to High(AJobs) do
+      if not FHasCurrentJob or not (AJobs[i] = FCurrentJob) then
+        FJobs.Add(AJobs[i]);
   finally
     FLock.Leave;
   end;
   FEvent.SetEvent;
+end;
+
+procedure TPdfRenderWorker.DiscardRenders;
+begin
+  FLock.Enter;
+  try
+    Inc(FGeneration);
+    FHasCurrentJob := False;
+  finally
+    FLock.Leave;
+  end;
 end;
 
 procedure TPdfRenderWorker.DoConvertBitmap;
@@ -377,7 +698,7 @@ begin
   end;
 end;
 
-procedure TPdfRenderWorker.Execute;
+procedure TPdfRenderWorker.RenderJob(const AJob: TPdfRenderJob; AGeneration: Integer);
 type
   TCompositeJob = record
     DestRect: TRect;
@@ -388,9 +709,6 @@ var
   page: FPDF_PAGE;
   fpdfBitmap: FPDF_BITMAP;
   bmp: TBitmap;
-  jobPage, jobW, jobH: Integer;
-  jobZoom: Double;
-  jobScheme: TPdfColorScheme;
   scheme: FPDF_COLORSCHEME;
   pause: IFSDK_PAUSE;
   status: Integer;
@@ -404,6 +722,145 @@ var
   mtx: FS_MATRIX;
   jobs: array of TCompositeJob;
   jobIndex: Integer;
+  jobPage, jobW, jobH: Integer;
+  jobZoom: Double;
+  jobScheme: TPdfColorScheme;
+begin
+  jobPage := AJob.PageIndex;
+  jobW := AJob.Width;
+  jobH := AJob.Height;
+  jobZoom := AJob.Zoom;
+  jobScheme := AJob.Scheme;
+  bmp := nil;
+  fpdfBitmap := nil;
+  SetLength(jobs, 0);
+  InterlockedIncrement(PdfiumHighPriorityRequests);
+  try
+    FPdfLock.Enter;
+    try
+      page := FPDF_LoadPage(FDocHandle, jobPage);
+      if page = nil then
+        exit;
+      try
+        fpdfBitmap := FPDFBitmap_CreateEx(jobW, jobH, FPDFBitmap_BGRA, nil, 0);
+        if fpdfBitmap = nil then
+          exit;
+        if jobScheme.Enabled then
+        begin
+          scheme.path_fill_color := ColorToArgb(jobScheme.PathFillColor);
+          scheme.path_stroke_color := ColorToArgb(jobScheme.PathStrokeColor);
+          scheme.text_fill_color := ColorToArgb(jobScheme.TextFillColor);
+          scheme.text_stroke_color := ColorToArgb(jobScheme.TextStrokeColor);
+          pause.version := 1;
+          pause.NeedToPauseNow := @ViewerNeverPause;
+          pause.user := nil;
+          FPDFBitmap_FillRect(fpdfBitmap, 0, 0, jobW, jobH, ColorToArgb(jobScheme.BackgroundColor));
+          status := FPDF_RenderPageBitmapWithColorScheme_Start(fpdfBitmap, page, 0, 0, jobW, jobH, 0, FPDF_ANNOT, @scheme, @pause);
+          while status = FPDF_RENDER_TOBECONTINUED do
+            status := FPDF_RenderPage_Continue(page, @pause);
+          FPDF_RenderPage_Close(page);
+        end
+        else
+        begin
+          FPDFBitmap_FillRect(fpdfBitmap, 0, 0, jobW, jobH, $FFFFFFFF);
+          FPDF_RenderPageBitmap(fpdfBitmap, page, 0, 0, jobW, jobH, 0, FPDF_ANNOT);
+        end;
+        if jobScheme.Enabled or jobScheme.InvertImages then
+        begin
+          pageWidth := FPDF_GetPageWidthF(page);
+          pageHeight := FPDF_GetPageHeightF(page);
+          if (pageWidth > 0) and (pageHeight > 0) then
+          begin
+            jobCount := 0;
+            objCount := FPDFPage_CountObjects(page);
+            for i := 0 to objCount - 1 do
+            begin
+              pageObj := FPDFPage_GetObject(page, i);
+              if (FPDFPageObj_GetType(pageObj) = FPDF_PAGEOBJ_IMAGE) and (FPDFPageObj_GetBounds(pageObj, l, b, r, t) <> 0) and
+                 (FPDFPageObj_GetMatrix(pageObj, mtx) <> 0) then
+              begin
+                destRect := Rect(
+                  Round(l / pageWidth * jobW), Round((pageHeight - t) / pageHeight * jobH),
+                  Round(r / pageWidth * jobW), Round((pageHeight - b) / pageHeight * jobH));
+                srcImageBitmap := FPDFImageObj_GetRenderedBitmap(FDocHandle, page, pageObj);
+                if srcImageBitmap <> nil then
+                begin
+                  SetLength(jobs, jobCount + 1);
+                  jobs[jobCount].DestRect := destRect;
+                  jobs[jobCount].Matrix := mtx;
+                  jobs[jobCount].SrcBitmap := srcImageBitmap;
+                  Inc(jobCount);
+                end;
+              end;
+            end;
+          end;
+        end;
+      finally
+        FPDF_ClosePage(page);
+      end;
+    finally
+      FPdfLock.Leave;
+    end;
+  finally
+    InterlockedDecrement(PdfiumHighPriorityRequests);
+  end;
+
+  if (fpdfBitmap <> nil) and not Terminated then
+  begin
+    try
+      FConvertSource := fpdfBitmap;
+      Synchronize(@DoConvertBitmap);
+      bmp := FConvertResult;
+      FConvertResult := nil;
+      if bmp <> nil then
+      begin
+        for jobIndex := 0 to High(jobs) do
+        begin
+          FCompositeBmp := bmp;
+          FCompositeDestRect := jobs[jobIndex].DestRect;
+          FCompositeSrcBitmap := jobs[jobIndex].SrcBitmap;
+          FCompositeMatrix := jobs[jobIndex].Matrix;
+          FCompositePageWidth := pageWidth;
+          FCompositePageHeight := pageHeight;
+          FCompositeJobW := jobW;
+          FCompositeJobH := jobH;
+          FCompositeInvert := jobScheme.InvertImages;
+          Synchronize(@DoCompositeCurrentImage);
+        end;
+      end;
+    finally
+      FPdfLock.Enter;
+      try
+        for jobIndex := 0 to High(jobs) do
+          FPDFBitmap_Destroy(jobs[jobIndex].SrcBitmap);
+        FPDFBitmap_Destroy(fpdfBitmap);
+      finally
+        FPdfLock.Leave;
+      end;
+    end;
+  end
+  else if fpdfBitmap <> nil then
+  begin
+    FPdfLock.Enter;
+    try
+      FPDFBitmap_Destroy(fpdfBitmap);
+    finally
+      FPdfLock.Leave;
+    end;
+  end;
+  if (bmp <> nil) and not Terminated then
+  begin
+    notifier := TRenderReadyNotifier.Create(Self, AGeneration, bmp, jobPage, jobZoom, jobW, jobH, jobScheme);
+    Queue(@notifier.Notify);
+  end
+  else if bmp <> nil then
+    bmp.Free;
+end;
+
+procedure TPdfRenderWorker.Execute;
+var
+  job: TPdfRenderJob;
+  generation: Integer;
 begin
   while not Terminated do
   begin
@@ -412,146 +869,1164 @@ begin
       exit;
     FLock.Enter;
     try
-      if not FHasJob then
+      if FJobs.Count = 0 then
       begin
         FEvent.ResetEvent;
         continue;
       end;
-      jobPage := FJobPage;
-      jobW := FJobW;
-      jobH := FJobH;
-      jobZoom := FJobZoom;
-      jobScheme := FJobScheme;
-      FHasJob := False;
-      FEvent.ResetEvent;
+      job := FJobs[0];
+      FJobs.Delete(0);
+      if FJobs.Count = 0 then
+        FEvent.ResetEvent;
+      FCurrentJob := job;
+      FHasCurrentJob := True;
+      generation := FGeneration;
     finally
       FLock.Leave;
     end;
-    bmp := nil;
-    fpdfBitmap := nil;
-    SetLength(jobs, 0);
-    InterlockedIncrement(PdfiumHighPriorityRequests);
+    RenderJob(job, generation);
+    FLock.Enter;
     try
-      FPdfLock.Enter;
-      try
-        page := FPDF_LoadPage(FDocHandle, jobPage);
-        if page = nil then
-          continue;
-        try
-          fpdfBitmap := FPDFBitmap_CreateEx(jobW, jobH, FPDFBitmap_BGRA, nil, 0);
-          if fpdfBitmap = nil then
-            continue;
-          if jobScheme.Enabled then
-          begin
-            scheme.path_fill_color := ColorToArgb(jobScheme.PathFillColor);
-            scheme.path_stroke_color := ColorToArgb(jobScheme.PathStrokeColor);
-            scheme.text_fill_color := ColorToArgb(jobScheme.TextFillColor);
-            scheme.text_stroke_color := ColorToArgb(jobScheme.TextStrokeColor);
-            pause.version := 1;
-            pause.NeedToPauseNow := @ViewerNeverPause;
-            pause.user := nil;
-            FPDFBitmap_FillRect(fpdfBitmap, 0, 0, jobW, jobH, ColorToArgb(jobScheme.BackgroundColor));
-            status := FPDF_RenderPageBitmapWithColorScheme_Start(fpdfBitmap, page, 0, 0, jobW, jobH, 0, FPDF_ANNOT, @scheme, @pause);
-            while status = FPDF_RENDER_TOBECONTINUED do
-              status := FPDF_RenderPage_Continue(page, @pause);
-            FPDF_RenderPage_Close(page);
-          end
-          else
-          begin
-            FPDFBitmap_FillRect(fpdfBitmap, 0, 0, jobW, jobH, $FFFFFFFF);
-            FPDF_RenderPageBitmap(fpdfBitmap, page, 0, 0, jobW, jobH, 0, FPDF_ANNOT);
-          end;
-          if jobScheme.Enabled or jobScheme.InvertImages then
-          begin
-            pageWidth := FPDF_GetPageWidthF(page);
-            pageHeight := FPDF_GetPageHeightF(page);
-            if (pageWidth > 0) and (pageHeight > 0) then
-            begin
-              jobCount := 0;
-              objCount := FPDFPage_CountObjects(page);
-              for i := 0 to objCount - 1 do
-              begin
-                pageObj := FPDFPage_GetObject(page, i);
-                if (FPDFPageObj_GetType(pageObj) = FPDF_PAGEOBJ_IMAGE) and (FPDFPageObj_GetBounds(pageObj, l, b, r, t) <> 0) and
-                   (FPDFPageObj_GetMatrix(pageObj, mtx) <> 0) then
-                begin
-                  destRect := Rect(
-                    Round(l / pageWidth * jobW), Round((pageHeight - t) / pageHeight * jobH),
-                    Round(r / pageWidth * jobW), Round((pageHeight - b) / pageHeight * jobH));
-                  srcImageBitmap := FPDFImageObj_GetRenderedBitmap(FDocHandle, page, pageObj);
-                  if srcImageBitmap <> nil then
-                  begin
-                    SetLength(jobs, jobCount + 1);
-                    jobs[jobCount].DestRect := destRect;
-                    jobs[jobCount].Matrix := mtx;
-                    jobs[jobCount].SrcBitmap := srcImageBitmap;
-                    Inc(jobCount);
-                  end;
-                end;
-              end;
-            end;
-          end;
-        finally
-          FPDF_ClosePage(page);
-        end;
-      finally
-        FPdfLock.Leave;
-      end;
+      FHasCurrentJob := False;
     finally
-      InterlockedDecrement(PdfiumHighPriorityRequests);
+      FLock.Leave;
     end;
-
-    if (fpdfBitmap <> nil) and not Terminated then
-    begin
-      try
-        FConvertSource := fpdfBitmap;
-        Synchronize(@DoConvertBitmap);
-        bmp := FConvertResult;
-        FConvertResult := nil;
-        if bmp <> nil then
-        begin
-          for jobIndex := 0 to High(jobs) do
-          begin
-            FCompositeBmp := bmp;
-            FCompositeDestRect := jobs[jobIndex].DestRect;
-            FCompositeSrcBitmap := jobs[jobIndex].SrcBitmap;
-            FCompositeMatrix := jobs[jobIndex].Matrix;
-            FCompositePageWidth := pageWidth;
-            FCompositePageHeight := pageHeight;
-            FCompositeJobW := jobW;
-            FCompositeJobH := jobH;
-            FCompositeInvert := jobScheme.InvertImages;
-            Synchronize(@DoCompositeCurrentImage);
-          end;
-        end;
-      finally
-        FPdfLock.Enter;
-        try
-          for jobIndex := 0 to High(jobs) do
-            FPDFBitmap_Destroy(jobs[jobIndex].SrcBitmap);
-          FPDFBitmap_Destroy(fpdfBitmap);
-        finally
-          FPdfLock.Leave;
-        end;
-      end;
-    end
-    else if fpdfBitmap <> nil then
-    begin
-      FPdfLock.Enter;
-      try
-        FPDFBitmap_Destroy(fpdfBitmap);
-      finally
-        FPdfLock.Leave;
-      end;
-    end;
-    if (bmp <> nil) and not Terminated then
-    begin
-      notifier := TRenderReadyNotifier.Create(Self, bmp, jobPage, jobZoom, jobW, jobH, jobScheme);
-      Queue(@notifier.Notify);
-    end
-    else if bmp <> nil then
-      bmp.Free;
   end;
+end;
+
+{ TPdfContinuousGeometry }
+
+constructor TPdfContinuousGeometry.Create;
+begin
+  inherited Create;
+  FPageWidthsPt := TPdfDoubleList.Create;
+  FPageHeightsPt := TPdfDoubleList.Create;
+  FLefts := TPdfIntegerList.Create;
+  FTops := TPdfIntegerList.Create;
+  FWidths := TPdfIntegerList.Create;
+  FHeights := TPdfIntegerList.Create;
+end;
+
+destructor TPdfContinuousGeometry.Destroy;
+begin
+  FHeights.Free;
+  FWidths.Free;
+  FTops.Free;
+  FLefts.Free;
+  FPageHeightsPt.Free;
+  FPageWidthsPt.Free;
+  inherited Destroy;
+end;
+
+procedure TPdfContinuousGeometry.ClearPageSizes;
+begin
+  FPageWidthsPt.Clear;
+  FPageHeightsPt.Clear;
+  FLefts.Clear;
+  FTops.Clear;
+  FWidths.Clear;
+  FHeights.Clear;
+  FContentWidth := 0;
+  FContentHeight := 0;
+end;
+
+procedure TPdfContinuousGeometry.AddPageSize(AWidth, AHeight: Double);
+begin
+  FPageWidthsPt.Add(AWidth);
+  FPageHeightsPt.Add(AHeight);
+end;
+
+procedure TPdfContinuousGeometry.Build(AScale: Double; AGap: Integer);
+var
+  i, w, h, maxW, y: Integer;
+begin
+  FLefts.Clear;
+  FTops.Clear;
+  FWidths.Clear;
+  FHeights.Clear;
+  FContentWidth := 0;
+  FContentHeight := 0;
+  if FPageWidthsPt.Count = 0 then
+    exit;
+  maxW := 0;
+  for i := 0 to FPageWidthsPt.Count - 1 do
+  begin
+    w := Round(FPageWidthsPt[i] * AScale);
+    h := Round(FPageHeightsPt[i] * AScale);
+    if w < 1 then
+      w := 1;
+    if h < 1 then
+      h := 1;
+    FWidths.Add(w);
+    FHeights.Add(h);
+    if w > maxW then
+      maxW := w;
+  end;
+  FContentWidth := maxW + 2 * AGap;
+  y := AGap;
+  for i := 0 to FWidths.Count - 1 do
+  begin
+    FLefts.Add((FContentWidth - FWidths[i]) div 2);
+    FTops.Add(y);
+    y := y + FHeights[i] + AGap;
+  end;
+  FContentHeight := y;
+end;
+
+function TPdfContinuousGeometry.PageCount: Integer;
+begin
+  Result := FTops.Count;
+end;
+
+function TPdfContinuousGeometry.PageWidthPt(APageIndex: Integer): Double;
+begin
+  Result := FPageWidthsPt[APageIndex];
+end;
+
+function TPdfContinuousGeometry.PageHeightPt(APageIndex: Integer): Double;
+begin
+  Result := FPageHeightsPt[APageIndex];
+end;
+
+function TPdfContinuousGeometry.MaxPageWidthPt: Double;
+var
+  i: Integer;
+begin
+  Result := 0;
+  for i := 0 to FPageWidthsPt.Count - 1 do
+    if FPageWidthsPt[i] > Result then
+      Result := FPageWidthsPt[i];
+end;
+
+function TPdfContinuousGeometry.MaxPageHeightPt: Double;
+var
+  i: Integer;
+begin
+  Result := 0;
+  for i := 0 to FPageHeightsPt.Count - 1 do
+    if FPageHeightsPt[i] > Result then
+      Result := FPageHeightsPt[i];
+end;
+
+function TPdfContinuousGeometry.TotalPageHeightPt: Double;
+var
+  i: Integer;
+begin
+  Result := 0;
+  for i := 0 to FPageHeightsPt.Count - 1 do
+    Result := Result + FPageHeightsPt[i];
+end;
+
+function TPdfContinuousGeometry.PageRect(APageIndex: Integer): TRect;
+begin
+  Result := Rect(FLefts[APageIndex], FTops[APageIndex], FLefts[APageIndex] + FWidths[APageIndex],
+    FTops[APageIndex] + FHeights[APageIndex]);
+end;
+
+function TPdfContinuousGeometry.IndexAtOrAbove(AY: Integer): Integer;
+var
+  lo, hi, mid: Integer;
+begin
+  lo := 0;
+  hi := FTops.Count - 1;
+  while lo < hi do
+  begin
+    mid := (lo + hi + 1) div 2;
+    if FTops[mid] <= AY then
+      lo := mid
+    else
+      hi := mid - 1;
+  end;
+  Result := lo;
+end;
+
+function TPdfContinuousGeometry.PageAt(AX, AY: Integer): Integer;
+var
+  i: Integer;
+begin
+  Result := -1;
+  if FTops.Count = 0 then
+    exit;
+  i := IndexAtOrAbove(AY);
+  if (AY >= FTops[i]) and (AY < FTops[i] + FHeights[i]) and (AX >= FLefts[i]) and (AX < FLefts[i] + FWidths[i]) then
+    Result := i;
+end;
+
+function TPdfContinuousGeometry.PageNearY(AY: Integer): Integer;
+begin
+  Result := -1;
+  if FTops.Count = 0 then
+    exit;
+  Result := IndexAtOrAbove(AY);
+end;
+
+function TPdfContinuousGeometry.VisibleRange(ATop, AHeight: Integer; out AFirst, ALast: Integer): Boolean;
+begin
+  AFirst := 0;
+  ALast := -1;
+  Result := False;
+  if (FTops.Count = 0) or (AHeight <= 0) then
+    exit;
+  AFirst := IndexAtOrAbove(ATop);
+  if FTops[AFirst] + FHeights[AFirst] <= ATop then
+    Inc(AFirst);
+  ALast := IndexAtOrAbove(ATop + AHeight - 1);
+  if FTops[ALast] > ATop + AHeight - 1 then
+    Dec(ALast);
+  Result := AFirst <= ALast;
+end;
+
+function TPdfContinuousGeometry.MostVisiblePage(ATop, AHeight: Integer): Integer;
+var
+  first, last, i, a, b, best: Integer;
+begin
+  Result := -1;
+  if not VisibleRange(ATop, AHeight, first, last) then
+  begin
+    Result := PageNearY(ATop);
+    exit;
+  end;
+  best := -1;
+  for i := first to last do
+  begin
+    a := FTops[i];
+    if a < ATop then
+      a := ATop;
+    b := FTops[i] + FHeights[i];
+    if b > ATop + AHeight then
+      b := ATop + AHeight;
+    if b - a > best then
+    begin
+      best := b - a;
+      Result := i;
+    end;
+  end;
+end;
+
+class function TPdfContinuousGeometry.ScrollRange(AExtent, AViewportExtent: Integer; out AScale: Double): Integer;
+begin
+  if AExtent <= MAX_NATIVE_SCROLL_RANGE then
+  begin
+    Result := AExtent;
+    AScale := 1.0;
+  end
+  else
+  begin
+    Result := MAX_NATIVE_SCROLL_RANGE;
+    // Win32 clamps Position to (Range - raw client size), not (Range - Page).
+    if AViewportExtent < Result then
+      AScale := (AExtent - AViewportExtent) / (Result - AViewportExtent)
+    else
+      AScale := AExtent / Result;
+  end;
+end;
+
+{ TPdfViewLayout }
+
+constructor TPdfViewLayout.Create(AViewer: TPdfViewer);
+begin
+  inherited Create;
+  FViewer := AViewer;
+end;
+
+procedure TPdfViewLayout.Activate;
+begin
+end;
+
+procedure TPdfViewLayout.Deactivate;
+begin
+end;
+
+procedure TPdfViewLayout.PageReselected;
+begin
+end;
+
+procedure TPdfViewLayout.KeyDown(var AKey: Word; AShift: TShiftState);
+begin
+end;
+
+function TPdfViewLayout.HandleScroll: Boolean;
+begin
+  Result := False;
+end;
+
+function TPdfViewLayout.PageScale(APageIndex: Integer): Double;
+begin
+  Result := FViewer.FZoom * FViewer.DPIScale;
+end;
+
+function TPdfViewLayout.VisiblePages(out AFirst, ALast: Integer): Boolean;
+begin
+  AFirst := FViewer.FPageIndex;
+  ALast := AFirst;
+  Result := (FViewer.FDocument <> nil) and (AFirst >= 0) and (AFirst < FViewer.FDocument.PageCount);
+end;
+
+function TPdfViewLayout.PageNearY(AY: Integer; out APosition: Integer): Integer;
+begin
+  APosition := 0;
+  Result := FViewer.FPageIndex;
+end;
+
+procedure TPdfViewLayout.ScrollContentBy(ADX, ADY: Integer);
+begin
+end;
+
+{ TPdfSinglePageLayout }
+
+constructor TPdfSinglePageLayout.Create(AViewer: TPdfViewer);
+begin
+  inherited Create(AViewer);
+  FCachedPageIndex := -1;
+end;
+
+destructor TPdfSinglePageLayout.Destroy;
+begin
+  FreeAndNil(FCachedBitmap);
+  inherited Destroy;
+end;
+
+procedure TPdfSinglePageLayout.Clear;
+begin
+  FreeAndNil(FCachedBitmap);
+  FCachedPageIndex := -1;
+end;
+
+procedure TPdfSinglePageLayout.UpdateLayout;
+var
+  w, h: Integer;
+begin
+  if not FViewer.CurrentPixelSize(w, h) then
+  begin
+    FViewer.FPaintBox.Width := 1;
+    FViewer.FPaintBox.Height := 1;
+    FViewer.FPaintBox.Left := 0;
+    FViewer.FPaintBox.Top := 0;
+    exit;
+  end;
+  FViewer.FPaintBox.Width := w;
+  FViewer.FPaintBox.Height := h;
+  if FViewer.FCenterHorizontally and (w < FViewer.ClientWidth) then
+    FViewer.FPaintBox.Left := (FViewer.ClientWidth - w) div 2
+  else
+    FViewer.FPaintBox.Left := 0;
+  if FViewer.FCenterVertically and (h < FViewer.ClientHeight) then
+    FViewer.FPaintBox.Top := (FViewer.ClientHeight - h) div 2
+  else
+    FViewer.FPaintBox.Top := 0;
+end;
+
+procedure TPdfSinglePageLayout.RequestRenderIfNeeded;
+var
+  w, h: Integer;
+begin
+  if (FViewer.FDocument = nil) or (FViewer.FWorker = nil) then
+    exit;
+  if not FViewer.CurrentPixelSize(w, h) then
+    exit;
+  if (FCachedBitmap <> nil) and (FCachedPageIndex = FViewer.FPageIndex) and
+     (Abs(FCachedZoom - FViewer.FZoom) < 1e-6) and (FCachedPixelW = w) and (FCachedPixelH = h) and
+     ColorSchemeEquals(FCachedScheme, FViewer.FColorScheme) then
+    exit;
+  FViewer.FWorker.RequestRender(FViewer.FPageIndex, w, h, FViewer.FZoom, FViewer.FColorScheme);
+end;
+
+procedure TPdfSinglePageLayout.RenderReady(ABitmap: TBitmap; APageIndex: Integer; AZoom: Double; APixelW, APixelH: Integer;
+  const AScheme: TPdfColorScheme);
+begin
+  if (APageIndex <> FViewer.FPageIndex) or (Abs(AZoom - FViewer.FZoom) > 1e-6) or not ColorSchemeEquals(AScheme, FViewer.FColorScheme) then
+  begin
+    { Superseded by a newer request while this one was in flight. }
+    ABitmap.Free;
+    exit;
+  end;
+  FreeAndNil(FCachedBitmap);
+  FCachedBitmap := ABitmap;
+  FCachedPageIndex := APageIndex;
+  FCachedZoom := AZoom;
+  FCachedPixelW := APixelW;
+  FCachedPixelH := APixelH;
+  FCachedScheme := AScheme;
+  FViewer.FPaintBox.Invalidate;
+end;
+
+function TPdfSinglePageLayout.Paint(ACanvas: TCanvas): Boolean;
+var
+  destRect: TRect;
+  w, h: Integer;
+begin
+  Result := FViewer.CurrentPixelSize(w, h);
+  if not Result then
+    exit;
+
+  destRect := Rect(0, 0, w, h);
+  if (FCachedBitmap <> nil) and (FCachedPageIndex = FViewer.FPageIndex) and
+     (Abs(FCachedZoom - FViewer.FZoom) < 1e-6) and (FCachedPixelW = w) and (FCachedPixelH = h) and
+     ColorSchemeEquals(FCachedScheme, FViewer.FColorScheme) then
+    ACanvas.Draw(0, 0, FCachedBitmap)
+  else
+  begin
+    { Deliberately keep showing the stale bitmap, not a blank fill, while the new one renders. }
+    if FCachedBitmap <> nil then
+    begin
+      if (FCachedBitmap.Width = w) and (FCachedBitmap.Height = h) then
+        ACanvas.Draw(0, 0, FCachedBitmap)
+      else
+        ACanvas.StretchDraw(destRect, FCachedBitmap);
+    end
+    else
+    begin
+      if FViewer.FColorScheme.Enabled then
+        ACanvas.Brush.Color := FViewer.FColorScheme.BackgroundColor
+      else
+        ACanvas.Brush.Color := clWhite;
+      ACanvas.FillRect(destRect);
+    end;
+    RequestRenderIfNeeded;
+  end;
+  ACanvas.Pen.Color := FViewer.FPageBorderColor;
+  ACanvas.Brush.Style := bsClear;
+  ACanvas.Rectangle(destRect);
+  ACanvas.Brush.Style := bsSolid;
+end;
+
+procedure TPdfSinglePageLayout.PageIndexChanged;
+begin
+  UpdateLayout;
+  { GotoBookmark relies on this reset: it leaves the scroll position alone
+    when the bookmark has no vertical coordinate, which is only "top"
+    because this already ran first. }
+  FViewer.VertScrollBar.Position := 0;
+  FViewer.HorzScrollBar.Position := 0;
+end;
+
+procedure TPdfSinglePageLayout.ScrollToPageY(APageIndex, APixelY: Integer);
+begin
+  FViewer.VertScrollBar.Position := APixelY;
+end;
+
+function TPdfSinglePageLayout.PageAtPoint(AX, AY: Integer): Integer;
+begin
+  Result := FViewer.FPageIndex;
+end;
+
+function TPdfSinglePageLayout.PageOrigin(APageIndex: Integer): TPoint;
+begin
+  Result := Point(0, 0);
+end;
+
+function TPdfSinglePageLayout.PageScale(APageIndex: Integer): Double;
+var
+  page: TPdfPage;
+begin
+  page := FViewer.FDocument.Pages[APageIndex];
+  Result := FitRenderScale(page.Width, page.Height, FViewer.FZoom * FViewer.DPIScale);
+end;
+
+function TPdfSinglePageLayout.FitZoom(AMode: TPdfZoomMode; out AZoom: Double): Boolean;
+var
+  page: TPdfPage;
+  fullW, fullH, availW, availH: Integer;
+  pixH, pixW, zw, zh: Double;
+begin
+  Result := False;
+  AZoom := 0;
+  page := FViewer.FDocument.Pages[FViewer.FPageIndex];
+  case AMode of
+    zmFitWidth:
+      if page.Width > 0 then
+      begin
+        { ClientSizeWithoutBar, not ClientWidth/Height: those reflect scrollbars
+          from the PREVIOUS zoom, not the fit being computed now, causing
+          scrollbar thrashing (grow one, which eats into the width, which forces
+          the other). }
+        fullW := FViewer.VertScrollBar.ClientSizeWithoutBar;
+        fullH := FViewer.HorzScrollBar.ClientSizeWithoutBar;
+        AZoom := fullW / (page.Width * FViewer.DPIScale);
+        pixH := page.Height * AZoom * FViewer.DPIScale;
+        if (page.Height > 0) and (pixH > fullH) then
+        begin
+          availW := fullW - FViewer.VertScrollBar.Size;
+          if availW > 0 then
+            AZoom := availW / (page.Width * FViewer.DPIScale);
+        end;
+        Result := True;
+      end;
+    zmFitHeight:
+      if page.Height > 0 then
+      begin
+        fullW := FViewer.VertScrollBar.ClientSizeWithoutBar;
+        fullH := FViewer.HorzScrollBar.ClientSizeWithoutBar;
+        AZoom := fullH / (page.Height * FViewer.DPIScale);
+        pixW := page.Width * AZoom * FViewer.DPIScale;
+        if (page.Width > 0) and (pixW > fullW) then
+        begin
+          availH := fullH - FViewer.HorzScrollBar.Size;
+          if availH > 0 then
+            AZoom := availH / (page.Height * FViewer.DPIScale);
+        end;
+        Result := True;
+      end;
+    zmFitPage:
+      if (page.Width > 0) and (page.Height > 0) then
+      begin
+        { ClientSizeWithoutBar, not ClientWidth/Height, which may still be
+          narrowed by a scrollbar left over from a previous zoom mode. }
+        fullW := FViewer.VertScrollBar.ClientSizeWithoutBar;
+        fullH := FViewer.HorzScrollBar.ClientSizeWithoutBar;
+        zw := fullW / (page.Width * FViewer.DPIScale);
+        zh := fullH / (page.Height * FViewer.DPIScale);
+        if zw < zh then
+          AZoom := zw
+        else
+          AZoom := zh;
+        Result := True;
+      end;
+  end;
+end;
+
+function TPdfSinglePageLayout.SelectionSourceBitmap(APageIndex: Integer): TBitmap;
+var
+  curW, curH: Integer;
+begin
+  Result := nil;
+  { FCachedBitmap must be the CURRENT page at the CURRENT zoom/pixel size -
+    otherwise a highlight computed at the current zoom could blend onto a
+    bitmap still mid-re-render, landing on the wrong pixels. }
+  if (FCachedBitmap = nil) or (FCachedPageIndex <> FViewer.FPageIndex) or (Abs(FCachedZoom - FViewer.FZoom) > 1e-6) then
+    exit;
+  if not FViewer.CurrentPixelSize(curW, curH) or (FCachedPixelW <> curW) or (FCachedPixelH <> curH) then
+    exit;
+  Result := FCachedBitmap;
+end;
+
+procedure TPdfSinglePageLayout.InvalidateRenders;
+begin
+  FCachedPageIndex := -1;
+end;
+
+{ TPdfPageBitmapItem }
+
+destructor TPdfPageBitmapItem.Destroy;
+begin
+  FBitmap.Free;
+  inherited Destroy;
+end;
+
+{ TPdfContinuousLayout }
+
+constructor TPdfContinuousLayout.Create(AViewer: TPdfViewer);
+begin
+  inherited Create(AViewer);
+  FGeometry := TPdfContinuousGeometry.Create;
+  FBitmaps := TPdfPageBitmapList.Create(True);
+  FLastRequest := TPdfRenderJobList.Create;
+  FVScale := 1.0;
+  FHScale := 1.0;
+  FPageScale := 1.0;
+end;
+
+destructor TPdfContinuousLayout.Destroy;
+begin
+  FLastRequest.Free;
+  FBitmaps.Free;
+  FGeometry.Free;
+  inherited Destroy;
+end;
+
+procedure TPdfContinuousLayout.Activate;
+begin
+  FViewer.AutoScroll := False;
+  // Without Tracking LCL ignores SB_THUMBTRACK, so dragging the thumb would scroll only on release.
+  FSavedHTracking := FViewer.HorzScrollBar.Tracking;
+  FSavedVTracking := FViewer.VertScrollBar.Tracking;
+  FViewer.HorzScrollBar.Tracking := True;
+  FViewer.VertScrollBar.Tracking := True;
+end;
+
+procedure TPdfContinuousLayout.Deactivate;
+begin
+  FScrollingFromCode := True;
+  try
+    FViewer.VertScrollBar.Position := 0;
+    FViewer.HorzScrollBar.Position := 0;
+    FViewer.VertScrollBar.Range := 0;
+    FViewer.HorzScrollBar.Range := 0;
+  finally
+    FScrollingFromCode := False;
+  end;
+  FBitmaps.Clear;
+  FLastRequest.Clear;
+  FViewer.HorzScrollBar.Tracking := FSavedHTracking;
+  FViewer.VertScrollBar.Tracking := FSavedVTracking;
+  FViewer.AutoScroll := True;
+end;
+
+procedure TPdfContinuousLayout.Clear;
+begin
+  FBitmaps.Clear;
+  FLastRequest.Clear;
+  FGeometry.ClearPageSizes;
+  FSizesLoaded := False;
+end;
+
+function TPdfContinuousLayout.ScrollX: Integer;
+begin
+  Result := FScrollX;
+end;
+
+function TPdfContinuousLayout.ScrollY: Integer;
+begin
+  Result := FScrollY;
+end;
+
+procedure TPdfContinuousLayout.ClampScroll(var AX, AY: Integer);
+var
+  maxX, maxY: Integer;
+begin
+  maxX := FGeometry.ContentWidth - FViewer.ClientWidth;
+  maxY := FGeometry.ContentHeight - FViewer.ClientHeight;
+  if AX > maxX then
+    AX := maxX;
+  if AY > maxY then
+    AY := maxY;
+  if AX < 0 then
+    AX := 0;
+  if AY < 0 then
+    AY := 0;
+end;
+
+procedure TPdfContinuousLayout.ScrollContentTo(AX, AY: Integer);
+begin
+  ClampScroll(AX, AY);
+  FScrollX := AX;
+  FScrollY := AY;
+  FScrollingFromCode := True;
+  try
+    FViewer.HorzScrollBar.Position := Round(AX / FHScale);
+    FViewer.VertScrollBar.Position := Round(AY / FVScale);
+  finally
+    FScrollingFromCode := False;
+  end;
+  PinPaintBox;
+end;
+
+// Same as TPdfThumbnailPanel.PinPaintBoxBounds: at the scroll offset, via DoSetBounds to avoid re-entrancy.
+procedure TPdfContinuousLayout.PinPaintBox;
+begin
+  TPaintBoxAccess(FViewer.FPaintBox).DoSetBounds(FViewer.HorzScrollBar.Position, FViewer.VertScrollBar.Position,
+    FViewer.ClientWidth, FViewer.ClientHeight);
+  FViewer.FPaintBox.Invalidate;
+end;
+
+procedure TPdfContinuousLayout.EnsureSizes;
+var
+  i: Integer;
+  size: TPdfPageSize;
+begin
+  if FSizesLoaded then
+    exit;
+  FGeometry.ClearPageSizes;
+  if FViewer.FDocument = nil then
+    exit;
+  for i := 0 to FViewer.FDocument.PageCount - 1 do
+  begin
+    size := FViewer.FDocument.PageSizes[i];
+    FGeometry.AddPageSize(size.Width, size.Height);
+  end;
+  FSizesLoaded := True;
+end;
+
+procedure TPdfContinuousLayout.UpdateLayout;
+var
+  viewW, viewH, anchorY, anchorViewY, anchorDeltaY, anchorPage: Integer;
+  anchorFracX, anchorFracY: Double;
+  hasAnchor: Boolean;
+  r: TRect;
+begin
+  viewW := FViewer.ClientWidth;
+  viewH := FViewer.ClientHeight;
+  hasAnchor := FGeometry.PageCount > 0;
+  anchorPage := 0;
+  anchorFracX := 0;
+  anchorFracY := 0;
+  anchorDeltaY := 0;
+  anchorViewY := 0;
+  if hasAnchor then
+  begin
+    // After a resize keep the part of the top page that was visible, otherwise the view center.
+    if (viewW = FLayoutViewW) and (viewH = FLayoutViewH) then
+      anchorViewY := viewH div 2;
+    anchorY := ScrollY + anchorViewY - FOffsetY;
+    anchorPage := FGeometry.PageNearY(anchorY);
+    r := FGeometry.PageRect(anchorPage);
+    if (anchorY >= r.Bottom) and (anchorPage < FGeometry.PageCount - 1) then
+    begin
+      Inc(anchorPage);
+      r := FGeometry.PageRect(anchorPage);
+    end;
+    if (anchorY >= r.Top) and (r.Height > 0) then
+      anchorFracY := (anchorY - r.Top) / r.Height
+    else
+      anchorDeltaY := anchorY - r.Top;
+    if FGeometry.ContentWidth > 0 then
+      anchorFracX := (ScrollX + FLayoutViewW div 2 - FOffsetX) / FGeometry.ContentWidth;
+  end;
+  EnsureSizes;
+  // One scale for all pages, so that the largest one still renders unstretched.
+  FPageScale := FitRenderScale(FGeometry.MaxPageWidthPt, FGeometry.MaxPageHeightPt, FViewer.FZoom * FViewer.DPIScale);
+  FGeometry.Build(FPageScale, FViewer.FPageGap);
+  FScrollingFromCode := True;
+  try
+    FViewer.VertScrollBar.Range := TPdfContinuousGeometry.ScrollRange(FGeometry.ContentHeight, viewH, FVScale);
+    FViewer.HorzScrollBar.Range := TPdfContinuousGeometry.ScrollRange(FGeometry.ContentWidth, viewW, FHScale);
+    // The native maximum is Range - client size; a smaller Page lets LCL accept positions the widgetset clamps.
+    FViewer.VertScrollBar.Page := viewH;
+    FViewer.HorzScrollBar.Page := viewW;
+  finally
+    FScrollingFromCode := False;
+  end;
+  FOffsetX := 0;
+  if FViewer.FCenterHorizontally and (FGeometry.ContentWidth < viewW) then
+    FOffsetX := (viewW - FGeometry.ContentWidth) div 2;
+  FOffsetY := 0;
+  if FViewer.FCenterVertically and (FGeometry.ContentHeight < viewH) then
+    FOffsetY := (viewH - FGeometry.ContentHeight) div 2;
+  if hasAnchor and (anchorPage < FGeometry.PageCount) then
+  begin
+    r := FGeometry.PageRect(anchorPage);
+    ScrollContentTo(Round(anchorFracX * FGeometry.ContentWidth) - viewW div 2,
+      r.Top + Round(anchorFracY * r.Height) + anchorDeltaY - anchorViewY);
+  end
+  else
+    ScrollContentTo(0, 0);
+  FLayoutViewW := FViewer.ClientWidth;
+  FLayoutViewH := FViewer.ClientHeight;
+end;
+
+function TPdfContinuousLayout.ViewRect(APageIndex: Integer): TRect;
+begin
+  Result := FGeometry.PageRect(APageIndex);
+  OffsetRect(Result, FOffsetX - ScrollX, FOffsetY - ScrollY);
+end;
+
+procedure TPdfContinuousLayout.RenderSize(APageIndex: Integer; out AWidth, AHeight: Integer);
+var
+  r: TRect;
+begin
+  r := FGeometry.PageRect(APageIndex);
+  AWidth := r.Right - r.Left;
+  AHeight := r.Bottom - r.Top;
+  if AWidth > MAX_PIXEL_DIMENSION then
+    AWidth := MAX_PIXEL_DIMENSION;
+  if AHeight > MAX_PIXEL_DIMENSION then
+    AHeight := MAX_PIXEL_DIMENSION;
+end;
+
+function TPdfContinuousLayout.FindBitmap(APageIndex: Integer): TPdfPageBitmapItem;
+var
+  i: Integer;
+begin
+  Result := nil;
+  for i := 0 to FBitmaps.Count - 1 do
+    if FBitmaps[i].FPageIndex = APageIndex then
+    begin
+      Result := FBitmaps[i];
+      exit;
+    end;
+end;
+
+function TPdfContinuousLayout.IsCurrent(AItem: TPdfPageBitmapItem): Boolean;
+var
+  w, h: Integer;
+begin
+  Result := False;
+  if (AItem = nil) or not AItem.FValid or (Abs(AItem.FZoom - FViewer.FZoom) > 1e-6) or
+     not ColorSchemeEquals(AItem.FScheme, FViewer.FColorScheme) then
+    exit;
+  RenderSize(AItem.FPageIndex, w, h);
+  Result := (AItem.FPixelW = w) and (AItem.FPixelH = h);
+end;
+
+procedure TPdfContinuousLayout.RequestRenders(AFirst, ALast: Integer);
+var
+  jobs: array of TPdfRenderJob;
+  i: Integer;
+  same: Boolean;
+
+  procedure AddPage(APageIndex: Integer);
+  var
+    job: TPdfRenderJob;
+  begin
+    if (APageIndex < 0) or (APageIndex >= FGeometry.PageCount) or IsCurrent(FindBitmap(APageIndex)) then
+      exit;
+    job.PageIndex := APageIndex;
+    RenderSize(APageIndex, job.Width, job.Height);
+    job.Zoom := FViewer.FZoom;
+    job.Scheme := FViewer.FColorScheme;
+    SetLength(jobs, Length(jobs) + 1);
+    jobs[High(jobs)] := job;
+  end;
+
+begin
+  if FViewer.FWorker = nil then
+    exit;
+  SetLength(jobs, 0);
+  for i := AFirst to ALast do
+    AddPage(i);
+  AddPage(AFirst - 1);
+  AddPage(ALast + 1);
+  same := Length(jobs) = FLastRequest.Count;
+  if same then
+  begin
+    for i := 0 to High(jobs) do
+      if not (jobs[i] = FLastRequest[i]) then
+      begin
+        same := False;
+        break;
+      end;
+  end;
+  if same then
+    exit;
+  FLastRequest.Clear;
+  for i := 0 to High(jobs) do
+    FLastRequest.Add(jobs[i]);
+  FViewer.FWorker.RequestRenders(jobs);
+end;
+
+// Evicts least recently painted bitmaps, never those of visible pages or their neighbours.
+procedure TPdfContinuousLayout.TrimCache;
+var
+  total, size: Int64;
+  first, last, i, victim: Integer;
+  oldest: QWord;
+begin
+  total := 0;
+  for i := 0 to FBitmaps.Count - 1 do
+    total := total + Int64(FBitmaps[i].FBitmap.Width) * FBitmaps[i].FBitmap.Height * 4;
+  if total <= CONTINUOUS_CACHE_LIMIT_BYTES then
+    exit;
+  if not FGeometry.VisibleRange(ScrollY - FOffsetY, FViewer.ClientHeight, first, last) then
+  begin
+    first := 0;
+    last := -1;
+  end;
+  Dec(first);
+  Inc(last);
+  while total > CONTINUOUS_CACHE_LIMIT_BYTES do
+  begin
+    victim := -1;
+    oldest := High(QWord);
+    for i := 0 to FBitmaps.Count - 1 do
+      if ((FBitmaps[i].FPageIndex < first) or (FBitmaps[i].FPageIndex > last)) and (FBitmaps[i].FLastUsed < oldest) then
+      begin
+        oldest := FBitmaps[i].FLastUsed;
+        victim := i;
+      end;
+    if victim < 0 then
+      break;
+    size := Int64(FBitmaps[victim].FBitmap.Width) * FBitmaps[victim].FBitmap.Height * 4;
+    total := total - size;
+    FBitmaps.Delete(victim);
+  end;
+end;
+
+function TPdfContinuousLayout.Paint(ACanvas: TCanvas): Boolean;
+var
+  first, last, i: Integer;
+  r: TRect;
+  item: TPdfPageBitmapItem;
+  now: QWord;
+begin
+  ACanvas.Brush.Color := FViewer.FBackgroundColor;
+  ACanvas.FillRect(Rect(0, 0, FViewer.ClientWidth, FViewer.ClientHeight));
+  Result := (FViewer.FDocument <> nil) and (FGeometry.PageCount > 0);
+  if not Result then
+    exit;
+  if not FGeometry.VisibleRange(ScrollY - FOffsetY, FViewer.ClientHeight, first, last) then
+    exit;
+  now := GetTickCount64;
+  for i := first to last do
+  begin
+    r := ViewRect(i);
+    item := FindBitmap(i);
+    if item <> nil then
+    begin
+      // Possibly stale (other zoom or color scheme) - shown stretched until the new render arrives.
+      item.FLastUsed := now;
+      if (item.FBitmap.Width = r.Right - r.Left) and (item.FBitmap.Height = r.Bottom - r.Top) then
+        ACanvas.Draw(r.Left, r.Top, item.FBitmap)
+      else
+        ACanvas.StretchDraw(r, item.FBitmap);
+    end
+    else
+    begin
+      if FViewer.FColorScheme.Enabled then
+        ACanvas.Brush.Color := FViewer.FColorScheme.BackgroundColor
+      else
+        ACanvas.Brush.Color := clWhite;
+      ACanvas.FillRect(r);
+    end;
+    ACanvas.Pen.Color := FViewer.FPageBorderColor;
+    ACanvas.Brush.Style := bsClear;
+    ACanvas.Rectangle(r);
+    ACanvas.Brush.Style := bsSolid;
+  end;
+  RequestRenders(first, last);
+end;
+
+procedure TPdfContinuousLayout.UpdatePageFromScroll;
+var
+  p: Integer;
+begin
+  p := FGeometry.MostVisiblePage(ScrollY - FOffsetY, FViewer.ClientHeight);
+  if (p < 0) or (p = FViewer.FPageIndex) then
+    exit;
+  FViewer.FPageIndex := p;
+  if Assigned(FViewer.FOnPageChanged) then
+    FViewer.FOnPageChanged(FViewer);
+end;
+
+function TPdfContinuousLayout.HandleScroll: Boolean;
+begin
+  if not FScrollingFromCode then
+  begin
+    FScrollX := Round(FViewer.HorzScrollBar.Position * FHScale);
+    FScrollY := Round(FViewer.VertScrollBar.Position * FVScale);
+    ClampScroll(FScrollX, FScrollY);
+  end;
+  PinPaintBox;
+  if not FScrollingFromCode then
+    UpdatePageFromScroll;
+  Result := True;
+end;
+
+procedure TPdfContinuousLayout.PageIndexChanged;
+var
+  r: TRect;
+  x: Integer;
+begin
+  if (FViewer.FPageIndex < 0) or (FViewer.FPageIndex >= FGeometry.PageCount) then
+    exit;
+  r := FGeometry.PageRect(FViewer.FPageIndex);
+  x := ScrollX;
+  if r.Right - r.Left <= FViewer.ClientWidth then
+    x := (r.Left + r.Right - FViewer.ClientWidth) div 2
+  else if (x + FViewer.ClientWidth <= r.Left) or (x >= r.Right) then
+    x := r.Left - FViewer.FPageGap;
+  ScrollContentTo(x, r.Top - FViewer.FPageGap);
+end;
+
+procedure TPdfContinuousLayout.PageReselected;
+begin
+  PageIndexChanged;
+end;
+
+procedure TPdfContinuousLayout.KeyDown(var AKey: Word; AShift: TShiftState);
+var
+  x, y, page: Integer;
+begin
+  if (ssCtrl in AShift) or (FGeometry.PageCount = 0) then
+    exit;
+  x := ScrollX;
+  y := ScrollY;
+  page := (FViewer.ClientHeight * 9) div 10;
+  case AKey of
+    VK_UP: y := y - KEY_SCROLL_STEP;
+    VK_DOWN: y := y + KEY_SCROLL_STEP;
+    VK_LEFT: x := x - KEY_SCROLL_STEP;
+    VK_RIGHT: x := x + KEY_SCROLL_STEP;
+    VK_PRIOR: y := y - page;
+    VK_NEXT: y := y + page;
+    VK_HOME: y := 0;
+    VK_END: y := FGeometry.ContentHeight;
+  else
+    exit;
+  end;
+  AKey := 0;
+  ScrollContentTo(x, y);
+  UpdatePageFromScroll;
+end;
+
+procedure TPdfContinuousLayout.ScrollToPageY(APageIndex, APixelY: Integer);
+begin
+  if (APageIndex < 0) or (APageIndex >= FGeometry.PageCount) then
+    exit;
+  ScrollContentTo(ScrollX, FGeometry.PageRect(APageIndex).Top + APixelY);
+end;
+
+function TPdfContinuousLayout.PageAtPoint(AX, AY: Integer): Integer;
+begin
+  Result := FGeometry.PageAt(AX + ScrollX - FOffsetX, AY + ScrollY - FOffsetY);
+end;
+
+function TPdfContinuousLayout.PageOrigin(APageIndex: Integer): TPoint;
+begin
+  Result := Point(0, 0);
+  if (APageIndex < 0) or (APageIndex >= FGeometry.PageCount) then
+    exit;
+  Result := ViewRect(APageIndex).TopLeft;
+end;
+
+function TPdfContinuousLayout.PageScale(APageIndex: Integer): Double;
+begin
+  Result := FPageScale;
+end;
+
+function TPdfContinuousLayout.FitZoom(AMode: TPdfZoomMode; out AZoom: Double): Boolean;
+var
+  fullW, fullH, gaps, n: Integer;
+  dpi, wPt, hPt, contentH, zw, zh: Double;
+begin
+  Result := False;
+  AZoom := 0;
+  EnsureSizes;
+  n := FViewer.FDocument.PageCount;
+  if n = 0 then
+    exit;
+  dpi := FViewer.DPIScale;
+  gaps := 2 * FViewer.FPageGap;
+  fullW := FViewer.VertScrollBar.ClientSizeWithoutBar;
+  fullH := FViewer.HorzScrollBar.ClientSizeWithoutBar;
+  case AMode of
+    zmFitWidth:
+      begin
+        wPt := FGeometry.MaxPageWidthPt;
+        if wPt <= 0 then
+          exit;
+        AZoom := (fullW - gaps) / (wPt * dpi);
+        contentH := FGeometry.TotalPageHeightPt * AZoom * dpi + (n + 1) * FViewer.FPageGap;
+        if (contentH > fullH) and (fullW - FViewer.VertScrollBar.Size - gaps > 0) then
+          AZoom := (fullW - FViewer.VertScrollBar.Size - gaps) / (wPt * dpi);
+        Result := True;
+      end;
+    zmFitHeight:
+      begin
+        hPt := FGeometry.PageHeightPt(FViewer.FPageIndex);
+        if hPt <= 0 then
+          exit;
+        AZoom := (fullH - gaps) / (hPt * dpi);
+        if (FGeometry.MaxPageWidthPt * AZoom * dpi + gaps > fullW) and (fullH - FViewer.HorzScrollBar.Size - gaps > 0) then
+          AZoom := (fullH - FViewer.HorzScrollBar.Size - gaps) / (hPt * dpi);
+        Result := True;
+      end;
+    zmFitPage:
+      begin
+        wPt := FGeometry.PageWidthPt(FViewer.FPageIndex);
+        hPt := FGeometry.PageHeightPt(FViewer.FPageIndex);
+        if (wPt <= 0) or (hPt <= 0) then
+          exit;
+        // The other pages keep the vertical scrollbar visible.
+        if n > 1 then
+          fullW := fullW - FViewer.VertScrollBar.Size;
+        zw := (fullW - gaps) / (wPt * dpi);
+        zh := (fullH - gaps) / (hPt * dpi);
+        if zw < zh then
+          AZoom := zw
+        else
+          AZoom := zh;
+        Result := True;
+      end;
+  end;
+end;
+
+function TPdfContinuousLayout.SelectionSourceBitmap(APageIndex: Integer): TBitmap;
+var
+  item: TPdfPageBitmapItem;
+  r: TRect;
+begin
+  Result := nil;
+  item := FindBitmap(APageIndex);
+  if not IsCurrent(item) then
+    exit;
+  r := FGeometry.PageRect(APageIndex);
+  if (item.FBitmap.Width = r.Right - r.Left) and (item.FBitmap.Height = r.Bottom - r.Top) then
+    Result := item.FBitmap;
+end;
+
+procedure TPdfContinuousLayout.RenderReady(ABitmap: TBitmap; APageIndex: Integer; AZoom: Double; APixelW, APixelH: Integer;
+  const AScheme: TPdfColorScheme);
+var
+  item: TPdfPageBitmapItem;
+  w, h: Integer;
+begin
+  if (FViewer.FDocument = nil) or (APageIndex < 0) or (APageIndex >= FGeometry.PageCount) or
+     (Abs(AZoom - FViewer.FZoom) > 1e-6) or not ColorSchemeEquals(AScheme, FViewer.FColorScheme) then
+  begin
+    ABitmap.Free;
+    exit;
+  end;
+  RenderSize(APageIndex, w, h);
+  if (w <> APixelW) or (h <> APixelH) then
+  begin
+    ABitmap.Free;
+    exit;
+  end;
+  item := FindBitmap(APageIndex);
+  if item = nil then
+  begin
+    item := TPdfPageBitmapItem.Create;
+    item.FPageIndex := APageIndex;
+    FBitmaps.Add(item);
+  end
+  else
+    item.FBitmap.Free;
+  item.FBitmap := ABitmap;
+  item.FZoom := AZoom;
+  item.FPixelW := APixelW;
+  item.FPixelH := APixelH;
+  item.FScheme := AScheme;
+  item.FValid := True;
+  item.FLastUsed := GetTickCount64;
+  TrimCache;
+  FViewer.FPaintBox.Invalidate;
+end;
+
+function TPdfContinuousLayout.VisiblePages(out AFirst, ALast: Integer): Boolean;
+begin
+  Result := FGeometry.VisibleRange(ScrollY - FOffsetY, FViewer.ClientHeight, AFirst, ALast);
+end;
+
+function TPdfContinuousLayout.PageNearY(AY: Integer; out APosition: Integer): Integer;
+var
+  y: Integer;
+  r: TRect;
+begin
+  APosition := 0;
+  y := AY + ScrollY - FOffsetY;
+  Result := FGeometry.PageNearY(y);
+  if Result < 0 then
+    exit;
+  r := FGeometry.PageRect(Result);
+  if y < r.Top then
+    APosition := -1
+  else if y >= r.Bottom then
+    APosition := 1;
+end;
+
+procedure TPdfContinuousLayout.ScrollContentBy(ADX, ADY: Integer);
+begin
+  ScrollContentTo(ScrollX + ADX, ScrollY + ADY);
+  UpdatePageFromScroll;
+end;
+
+procedure TPdfContinuousLayout.InvalidateRenders;
+var
+  i: Integer;
+begin
+  for i := 0 to FBitmaps.Count - 1 do
+    FBitmaps[i].FValid := False;
+  FLastRequest.Clear;
+  FSizesLoaded := False;
+end;
+
+{ TPdfTextPageItem }
+
+destructor TPdfTextPageItem.Destroy;
+begin
+  FTextPage.Free;
+  FPage.Free;
+  inherited Destroy;
 end;
 
 { TPdfViewer }
@@ -573,6 +2048,7 @@ begin
   FZoomMode := zmManual;
   FCenterHorizontally := False;
   FCenterVertically := False;
+  FPageGap := DEFAULT_PAGE_GAP;
   FColorScheme.Enabled := False;
   FColorScheme.PathFillColor := clSilver;
   FColorScheme.PathStrokeColor := clSilver;
@@ -580,15 +2056,16 @@ begin
   FColorScheme.TextStrokeColor := clWhite;
   FColorScheme.BackgroundColor := $00202020;
   FColorScheme.InvertImages := False;
-  FCachedPageIndex := -1;
-  FTextPageIndex := -1;
   FLinkListPageIndex := -1;
   FHoveredLinkIndex := -1;
-  FSelectionAnchor := -1;
-  FShownStart := -1;
-  FShownCount := 0;
+  FTextPages := TPdfTextPageItemList.Create;
+  FPageTexts := TPdfPageTextMap.Create;
+  FPageTexts.Sorted := True;
+  FSelAnchor := TextPos(-1, 0);
+  FSelFocus := FSelAnchor;
   FLastRedraw := 0;
   Color := FBackgroundColor;
+  FLayout := TPdfSinglePageLayout.Create(Self);
   FPaintBox := TPaintBox.Create(Self);
   FPaintBox.Parent := Self;
   FPaintBox.Left := 0;
@@ -600,16 +2077,22 @@ begin
   FPaintBox.OnMouseMove := @PaintBoxMouseMove;
   FPaintBox.OnMouseUp := @PaintBoxMouseUp;
   FPaintBox.OnMouseLeave := @PaintBoxMouseLeave;
+  FAutoScrollTimer := TTimer.Create(Self);
+  FAutoScrollTimer.Enabled := False;
+  FAutoScrollTimer.Interval := AUTO_SCROLL_MS;
+  FAutoScrollTimer.OnTimer := @AutoScrollTimerTick;
 end;
 
 destructor TPdfViewer.Destroy;
 begin
   FreeAndNil(FWorker);
-  FreeAndNil(FCachedBitmap);
-  FreeAndNil(FSelection);
-  FreeAndNil(FTextPage);
+  FLayout.Clear;
+  FreeAndNil(FTextPages);
+  FreeAndNil(FPageTexts);
   FreeAndNil(FLinkList);
+  FreeAndNil(FLinkPage);
   inherited Destroy;
+  FLayout.Free;
 end;
 
 function TPdfViewer.DPIScale: Double;
@@ -622,22 +2105,19 @@ begin
   if FDocument = AValue then
     exit;
   FreeAndNil(FWorker);
-  FreeAndNil(FCachedBitmap);
-  FreeAndNil(FSelection);
-  FreeAndNil(FTextPage);
+  FLayout.Clear;
+  FSelecting := False;
+  ClearSelection;
+  FTextPages.Clear;
   FreeAndNil(FLinkList);
-  FTextPageIndex := -1;
-  FCachedPageIndex := -1;
+  FreeAndNil(FLinkPage);
   FLinkListPageIndex := -1;
   FHoveredLinkIndex := -1;
   FDocument := AValue;
   FPageIndex := 0;
   if FDocument <> nil then
-  begin
     FWorker := TPdfRenderWorker.Create(FDocument.Handle, FDocument.Lock, @HandleRenderReady);
-    EnsureTextPageForCurrentPage; // already (re)creates FSelection too - do not also construct one here, it would leak
-  end;
-  UpdatePaintBoxSize;
+  FLayout.UpdateLayout;
   FPaintBox.Invalidate;
   if Assigned(FOnPageChanged) then
     FOnPageChanged(Self);
@@ -652,16 +2132,14 @@ begin
   if AValue >= FDocument.PageCount then
     AValue := FDocument.PageCount - 1;
   if AValue = FPageIndex then
+  begin
+    FLayout.PageReselected;
     exit;
+  end;
   FPageIndex := AValue;
   ClearSelection;
   FHoveredLinkIndex := -1; // would otherwise point at an unrelated link on the new page
-  UpdatePaintBoxSize;
-  { GotoBookmark relies on this reset: it leaves the scroll position alone
-    when the bookmark has no vertical coordinate, which is only "top"
-    because this already ran first. }
-  VertScrollBar.Position := 0;
-  HorzScrollBar.Position := 0;
+  FLayout.PageIndexChanged;
   FPaintBox.Invalidate;
   if Assigned(FOnPageChanged) then
     FOnPageChanged(Self);
@@ -680,66 +2158,164 @@ begin
   if Abs(AValue - FZoom) < 1e-6 then
     exit;
   FZoom := AValue;
-  UpdatePaintBoxSize;
+  FLayout.UpdateLayout;
   FPaintBox.Invalidate;
   if Assigned(FOnZoomChanged) then
     FOnZoomChanged(Self);
 end;
 
 function TPdfViewer.GetSelectedText: String;
-begin
-  if FSelection <> nil then
-    Result := FSelection.SelectedText
-  else
-    Result := '';
-end;
-
-function TPdfViewer.EnsureTextPageForCurrentPage: TPdfTextPage;
 var
-  page: TPdfPage;
+  selStart, selEnd: TPdfTextPos;
+  parts: array of String;
+  sep: String;
+  item: TPdfTextPageItem;
+  i, p, startIdx, count, total, pos: Integer;
 begin
-  if FDocument = nil then
-  begin
-    Result := nil;
+  Result := '';
+  if not HasSelection or (FDocument = nil) then
     exit;
-  end;
-  if FTextPageIndex <> FPageIndex then
+  OrderedSelection(selStart, selEnd);
+  SetLength(parts, selEnd.PageIndex - selStart.PageIndex + 1);
+  sep := LineEnding;
+  total := High(parts) * Length(sep);
+  for i := 0 to High(parts) do
   begin
-    FreeAndNil(FTextPage);
-    page := FDocument.Pages[FPageIndex];
-    FTextPage := TPdfTextPage.Create(page);
-    FTextPageIndex := FPageIndex;
-    FreeAndNil(FSelection);
-    FSelection := TPdfSelection.Create(FTextPage);
-    BuildLineMetrics;
+    p := selStart.PageIndex + i;
+    parts[i] := '';
+    if (p > selStart.PageIndex) and (p < selEnd.PageIndex) then
+      parts[i] := PageText(p)
+    else
+    begin
+      item := EnsureTextPage(p);
+      if (item <> nil) and SelectionRangeOnPage(p, item.FCharCount, startIdx, count) then
+        parts[i] := item.FTextPage.ExtractText(startIdx, count);
+    end;
+    Inc(total, Length(parts[i]));
   end;
-  Result := FTextPage;
+  SetLength(Result, total);
+  pos := 1;
+  for i := 0 to High(parts) do
+  begin
+    if i > 0 then
+    begin
+      Move(sep[1], Result[pos], Length(sep));
+      Inc(pos, Length(sep));
+    end;
+    if parts[i] <> '' then
+    begin
+      Move(parts[i][1], Result[pos], Length(parts[i]));
+      Inc(pos, Length(parts[i]));
+    end;
+  end;
 end;
 
-function TPdfViewer.EnsureLinksForCurrentPage: TPdfLinkList;
+function TPdfViewer.FindTextPage(APageIndex: Integer): TPdfTextPageItem;
+var
+  i: Integer;
+begin
+  Result := nil;
+  for i := 0 to FTextPages.Count - 1 do
+    if FTextPages[i].FPageIndex = APageIndex then
+    begin
+      Result := FTextPages[i];
+      exit;
+    end;
+end;
+
+function TPdfViewer.EnsureTextPage(APageIndex: Integer): TPdfTextPageItem;
+begin
+  Result := nil;
+  if (FDocument = nil) or (APageIndex < 0) or (APageIndex >= FDocument.PageCount) then
+    exit;
+  Result := FindTextPage(APageIndex);
+  if Result <> nil then
+    exit;
+  Result := TPdfTextPageItem.Create;
+  // One lock for the whole build, so it waits for a running render at most once.
+  FDocument.Lock.Enter;
+  try
+    try
+      Result.FPageIndex := APageIndex;
+      Result.FPage := FDocument.LoadPage(APageIndex);
+      Result.FTextPage := TPdfTextPage.Create(Result.FPage);
+      Result.FCharCount := Result.FTextPage.CharCount;
+      Result.BuildLineMetrics;
+    except
+      Result.Free;
+      raise;
+    end;
+  finally
+    FDocument.Lock.Leave;
+  end;
+  FTextPages.Add(Result);
+end;
+
+// Keeps the text pages of visible pages and of both selection ends.
+procedure TPdfViewer.TrimTextPages;
+var
+  first, last, i, p: Integer;
+begin
+  if not FLayout.VisiblePages(first, last) then
+  begin
+    first := 0;
+    last := -1;
+  end;
+  for i := FTextPages.Count - 1 downto 0 do
+  begin
+    p := FTextPages[i].FPageIndex;
+    if ((p < first) or (p > last)) and (p <> FSelAnchor.PageIndex) and (p <> FSelFocus.PageIndex) then
+      FTextPages.Delete(i);
+  end;
+end;
+
+function TPdfViewer.PageText(APageIndex: Integer): String;
+var
+  item: TPdfTextPageItem;
+  i: Integer;
+begin
+  item := FindTextPage(APageIndex);
+  if item <> nil then
+  begin
+    Result := item.FTextPage.ExtractText(0, item.FCharCount);
+    exit;
+  end;
+  if FPageTexts.Find(APageIndex, i) then
+  begin
+    Result := FPageTexts.Data[i];
+    exit;
+  end;
+  Result := LoadPageText(FDocument, APageIndex);
+  FPageTexts.Add(APageIndex, Result);
+end;
+
+function TPdfViewer.EnsureLinks(APageIndex: Integer): TPdfLinkList;
 begin
   if FDocument = nil then
   begin
     Result := nil;
     exit;
   end;
-  if FLinkListPageIndex <> FPageIndex then
+  if FLinkListPageIndex <> APageIndex then
   begin
     FreeAndNil(FLinkList);
-    FLinkList := TPdfLinkList.Create(FDocument.Pages[FPageIndex]);
-    FLinkListPageIndex := FPageIndex;
+    FreeAndNil(FLinkPage);
+    FLinkListPageIndex := -1;
+    FLinkPage := FDocument.LoadPage(APageIndex);
+    FLinkList := TPdfLinkList.Create(FLinkPage);
+    FLinkListPageIndex := APageIndex;
   end;
   Result := FLinkList;
 end;
 
-function TPdfViewer.LinkIndexAtPoint(APdfX, APdfY: Double): Integer;
+function TPdfViewer.LinkIndexAtPoint(APageIndex: Integer; APdfX, APdfY: Double): Integer;
 var
   links: TPdfLinkList;
   i: Integer;
   link: TPdfLink;
 begin
   Result := -1;
-  links := EnsureLinksForCurrentPage;
+  links := EnsureLinks(APageIndex);
   if links = nil then
     exit;
   for i := 0 to links.Count - 1 do
@@ -754,7 +2330,7 @@ begin
   end;
 end;
 
-procedure TPdfViewer.BuildLineMetrics;
+procedure TPdfTextPageItem.BuildLineMetrics;
 var
   i, key, m: Integer;
   ci: TPdfCharInfo;
@@ -796,7 +2372,7 @@ begin
   end;
 end;
 
-function TPdfViewer.LineMetricFor(AFontSize: Double; out AAscent, ADescent: Double): Boolean;
+function TPdfTextPageItem.LineMetricFor(AFontSize: Double; out AAscent, ADescent: Double): Boolean;
 var
   key, m: Integer;
 begin
@@ -815,13 +2391,15 @@ end;
 function TPdfViewer.CurrentPixelSize(out APixelW, APixelH: Integer): Boolean;
 var
   page: TPdfPage;
+  scale: Double;
 begin
   Result := False;
   if FDocument = nil then
     exit;
   page := FDocument.Pages[FPageIndex];
-  APixelW := Round(page.Width * FZoom * DPIScale);
-  APixelH := Round(page.Height * FZoom * DPIScale);
+  scale := FitRenderScale(page.Width, page.Height, FZoom * DPIScale);
+  APixelW := Round(page.Width * scale);
+  APixelH := Round(page.Height * scale);
   if APixelW < 1 then
     APixelW := 1;
   if APixelH < 1 then
@@ -833,36 +2411,12 @@ begin
   Result := True;
 end;
 
-procedure TPdfViewer.UpdatePaintBoxSize;
-var
-  w, h: Integer;
-begin
-  if not CurrentPixelSize(w, h) then
-  begin
-    FPaintBox.Width := 1;
-    FPaintBox.Height := 1;
-    FPaintBox.Left := 0;
-    FPaintBox.Top := 0;
-    exit;
-  end;
-  FPaintBox.Width := w;
-  FPaintBox.Height := h;
-  if FCenterHorizontally and (w < ClientWidth) then
-    FPaintBox.Left := (ClientWidth - w) div 2
-  else
-    FPaintBox.Left := 0;
-  if FCenterVertically and (h < ClientHeight) then
-    FPaintBox.Top := (ClientHeight - h) div 2
-  else
-    FPaintBox.Top := 0;
-end;
-
 procedure TPdfViewer.SetCenterHorizontally(AValue: Boolean);
 begin
   if FCenterHorizontally = AValue then
     exit;
   FCenterHorizontally := AValue;
-  UpdatePaintBoxSize;
+  FLayout.UpdateLayout;
 end;
 
 procedure TPdfViewer.SetCenterVertically(AValue: Boolean);
@@ -870,7 +2424,7 @@ begin
   if FCenterVertically = AValue then
     exit;
   FCenterVertically := AValue;
-  UpdatePaintBoxSize;
+  FLayout.UpdateLayout;
 end;
 
 procedure TPdfViewer.SetBackgroundColor(AValue: TColor);
@@ -977,13 +2531,85 @@ begin
     mid-ancestor-constructor). }
   if FPaintBox = nil then
     exit;
-  if FDocument <> nil then
-    case FZoomMode of
-      zmFitWidth: ZoomToFitWidth;
-      zmFitHeight: ZoomToFitHeight;
-      zmFitPage: ZoomToFitPage;
-    end;
-  UpdatePaintBoxSize;
+  FResizing := True;
+  try
+    ApplyZoomMode;
+  finally
+    FResizing := False;
+  end;
+  FLayout.UpdateLayout;
+end;
+
+procedure TPdfViewer.ApplyZoomMode;
+begin
+  if FDocument = nil then
+    exit;
+  case FZoomMode of
+    zmFitWidth: ZoomToFitWidth;
+    zmFitHeight: ZoomToFitHeight;
+    zmFitPage: ZoomToFitPage;
+  end;
+end;
+
+procedure TPdfViewer.Loaded;
+begin
+  inherited Loaded;
+  if FViewMode <> vmSinglePage then
+    ApplyViewMode;
+end;
+
+procedure TPdfViewer.SetViewMode(AValue: TPdfViewMode);
+begin
+  if FViewMode = AValue then
+    exit;
+  FViewMode := AValue;
+  if csLoading in ComponentState then
+    exit;
+  ApplyViewMode;
+end;
+
+procedure TPdfViewer.ApplyViewMode;
+var
+  oldLayout: TPdfViewLayout;
+begin
+  FSelecting := False;
+  ClearSelection;
+  if FHoveredLinkIndex >= 0 then
+  begin
+    if Assigned(FOnLinkLeave) then
+      FOnLinkLeave(Self, FLinkList[FHoveredLinkIndex]);
+    FHoveredLinkIndex := -1;
+  end;
+  if FWorker <> nil then
+  begin
+    FWorker.RequestRenders([]);
+    FWorker.DiscardRenders;
+  end;
+  oldLayout := FLayout;
+  oldLayout.Deactivate;
+  if FViewMode = vmContinuous then
+    FLayout := TPdfContinuousLayout.Create(Self)
+  else
+    FLayout := TPdfSinglePageLayout.Create(Self);
+  oldLayout.Clear;
+  oldLayout.Free;
+  FLayout.Activate;
+  FLayout.UpdateLayout;
+  FLayout.PageIndexChanged;
+  FPaintBox.Invalidate;
+end;
+
+procedure TPdfViewer.SetPageGap(AValue: Integer);
+begin
+  if AValue < 0 then
+    AValue := 0;
+  if FPageGap = AValue then
+    exit;
+  FPageGap := AValue;
+  if (csLoading in ComponentState) or (FViewMode <> vmContinuous) then
+    exit;
+  ApplyZoomMode;
+  FLayout.UpdateLayout;
 end;
 
 { FPaintBox sits under the mouse for the whole visible page area, so the OS
@@ -995,84 +2621,30 @@ begin
     FPaintBox.Cursor := Value;
 end;
 
-procedure TPdfViewer.RequestRenderIfNeeded;
-var
-  w, h: Integer;
+procedure TPdfViewer.ScrollBy(DeltaX, DeltaY: Integer);
 begin
-  if (FDocument = nil) or (FWorker = nil) then
-    exit;
-  if not CurrentPixelSize(w, h) then
-    exit;
-  if (FCachedBitmap <> nil) and (FCachedPageIndex = FPageIndex) and
-     (Abs(FCachedZoom - FZoom) < 1e-6) and (FCachedPixelW = w) and (FCachedPixelH = h) and
-     ColorSchemeEquals(FCachedScheme, FColorScheme) then
-    exit;
-  FWorker.RequestRender(FPageIndex, w, h, FZoom, FColorScheme);
+  if (FLayout = nil) or not FLayout.HandleScroll then
+    inherited ScrollBy(DeltaX, DeltaY);
 end;
 
 procedure TPdfViewer.HandleRenderReady(ABitmap: TBitmap; APageIndex: Integer; AZoom: Double; APixelW, APixelH: Integer; const AScheme: TPdfColorScheme);
 begin
-  if (APageIndex <> FPageIndex) or (Abs(AZoom - FZoom) > 1e-6) or not ColorSchemeEquals(AScheme, FColorScheme) then
-  begin
-    { Superseded by a newer request while this one was in flight. }
-    ABitmap.Free;
-    exit;
-  end;
-  FreeAndNil(FCachedBitmap);
-  FCachedBitmap := ABitmap;
-  FCachedPageIndex := APageIndex;
-  FCachedZoom := AZoom;
-  FCachedPixelW := APixelW;
-  FCachedPixelH := APixelH;
-  FCachedScheme := AScheme;
-  FPaintBox.Invalidate;
+  FLayout.RenderReady(ABitmap, APageIndex, AZoom, APixelW, APixelH, AScheme);
 end;
 
 procedure TPdfViewer.PaintBoxPaint(Sender: TObject);
-var
-  destRect: TRect;
-  w, h: Integer;
 begin
-  if not CurrentPixelSize(w, h) then
+  if not FLayout.Paint(FPaintBox.Canvas) then
     exit;
-
-  destRect := Rect(0, 0, w, h);
-  if (FCachedBitmap <> nil) and (FCachedPageIndex = FPageIndex) and
-     (Abs(FCachedZoom - FZoom) < 1e-6) and (FCachedPixelW = w) and (FCachedPixelH = h) and
-     ColorSchemeEquals(FCachedScheme, FColorScheme) then
-    FPaintBox.Canvas.Draw(0, 0, FCachedBitmap)
-  else
-  begin
-    { Deliberately keep showing the stale bitmap, not a blank fill, while the new one renders. }
-    if FCachedBitmap <> nil then
-    begin
-      if (FCachedBitmap.Width = w) and (FCachedBitmap.Height = h) then
-        FPaintBox.Canvas.Draw(0, 0, FCachedBitmap)
-      else
-        FPaintBox.Canvas.StretchDraw(destRect, FCachedBitmap);
-    end
-    else
-    begin
-      if FColorScheme.Enabled then
-        FPaintBox.Canvas.Brush.Color := FColorScheme.BackgroundColor
-      else
-        FPaintBox.Canvas.Brush.Color := clWhite;
-      FPaintBox.Canvas.FillRect(destRect);
-    end;
-    RequestRenderIfNeeded;
-  end;
-  FPaintBox.Canvas.Pen.Color := FPageBorderColor;
-  FPaintBox.Canvas.Brush.Style := bsClear;
-  FPaintBox.Canvas.Rectangle(destRect);
-  FPaintBox.Canvas.Brush.Style := bsSolid;
   DrawSelectionHighlight;
+  TrimTextPages;
   if Assigned(FOnAfterPaint) then
     FOnAfterPaint(Self, FPaintBox.Canvas);
 end;
 
 { ASource must be a stable, in-memory bitmap (the rendered page), not the
   live/scrolled widget canvas, or the highlight can tint the wrong pixels. }
-procedure AlphaBlendRect(const ASource, ADest: TCanvas; const ARect: TRect; AColor: TColor; AAlpha: Byte);
+procedure AlphaBlendRect(const ASource, ADest: TCanvas; const ARect: TRect; const ADestOffset: TPoint; AColor: TColor; AAlpha: Byte);
 var
   w, h, x, y: Integer;
   temp: TBitmap;
@@ -1110,13 +2682,13 @@ begin
       img.Free;
     end;
 
-    ADest.Draw(ARect.Left, ARect.Top, temp);
+    ADest.Draw(ARect.Left + ADestOffset.X, ARect.Top + ADestOffset.Y, temp);
   finally
     temp.Free;
   end;
 end;
 
-procedure TPdfViewer.DrawSelectionHighlight;
+procedure TPdfViewer.DrawPageSelection(AItem: TPdfTextPageItem; ASource: TBitmap; AStart, ACount: Integer);
 var
   page: TPdfPage;
   scale: Double;
@@ -1126,32 +2698,20 @@ var
   px: array of TRect;
   band: TRect;
   tmp: TRect;
-  curW, curH: Integer;
 begin
-  if (FSelection = nil) or FSelection.IsEmpty then
-    exit;
-  { FCachedBitmap must be the CURRENT page at the CURRENT zoom/pixel size -
-    otherwise a highlight computed at the current zoom could blend onto a
-    bitmap still mid-re-render, landing on the wrong pixels. }
-  if (FCachedBitmap = nil) or (FCachedPageIndex <> FPageIndex) or (Abs(FCachedZoom - FZoom) > 1e-6) then
-    exit;
-  if not CurrentPixelSize(curW, curH) or (FCachedPixelW <> curW) or (FCachedPixelH <> curH) then
-    exit;
-  page := FDocument.Pages[FPageIndex];
-  scale := FZoom * DPIScale;
-  selStart := FSelection.StartIndex;
-  selCount := FSelection.Count;
-  if selCount <= 0 then
-    exit;
+  page := AItem.FTextPage.Page;
+  scale := FLayout.PageScale(AItem.FPageIndex);
+  selStart := AStart;
+  selCount := ACount;
   SetLength(px, selCount);
   n := 0;
   for idx := selStart to selStart + selCount - 1 do
   begin
-    ci := FTextPage.Characters[idx];
+    ci := AItem.FTextPage.Characters[idx];
     if (ci.Bounds.Right <= ci.Bounds.Left) and (ci.Bounds.Top <= ci.Bounds.Bottom) then
       continue;
-    baseY := FTextPage.GetCharBaselineY(idx);
-    if LineMetricFor(ci.FontSize, ascent, descent) then
+    baseY := AItem.FTextPage.GetCharBaselineY(idx);
+    if AItem.LineMetricFor(ci.FontSize, ascent, descent) then
     begin
       extTop := baseY + ascent;
       extBottom := baseY - descent;
@@ -1200,56 +2760,157 @@ begin
     band.Left := band.Left - SELECTION_SIDE_MARGIN_PX;
     band.Right := band.Right + SELECTION_SIDE_MARGIN_PX;
     band.Bottom := band.Bottom + SELECTION_SIDE_MARGIN_PX;
-    AlphaBlendRect(FCachedBitmap.Canvas, FPaintBox.Canvas, band, FSelectionColor, FSelectionAlpha);
+    AlphaBlendRect(ASource.Canvas, FPaintBox.Canvas, band, FLayout.PageOrigin(AItem.FPageIndex), FSelectionColor, FSelectionAlpha);
     i := j;
   end;
 end;
 
-function TPdfViewer.DeviceToPagePoint(AX, AY: Integer; out APdfX, APdfY: Double): Boolean;
+procedure TPdfViewer.DrawSelectionHighlight;
 var
-  page: TPdfPage;
+  first, last, p, startIdx, count: Integer;
+  selStart, selEnd: TPdfTextPos;
+  source: TBitmap;
+  item: TPdfTextPageItem;
+begin
+  if not HasSelection or not FLayout.VisiblePages(first, last) then
+    exit;
+  OrderedSelection(selStart, selEnd);
+  if first < selStart.PageIndex then
+    first := selStart.PageIndex;
+  if last > selEnd.PageIndex then
+    last := selEnd.PageIndex;
+  for p := first to last do
+  begin
+    // Pages without a current bitmap are skipped before their text is loaded.
+    source := FLayout.SelectionSourceBitmap(p);
+    if source = nil then
+      continue;
+    item := EnsureTextPage(p);
+    if (item <> nil) and SelectionRangeOnPage(p, item.FCharCount, startIdx, count) then
+      DrawPageSelection(item, source, startIdx, count);
+  end;
+end;
+
+function TPdfViewer.HasSelection: Boolean;
+begin
+  Result := FSelAnchor.PageIndex >= 0;
+end;
+
+procedure TPdfViewer.OrderedSelection(out AStart, AEnd: TPdfTextPos);
+begin
+  if (FSelFocus.PageIndex < FSelAnchor.PageIndex) or
+     ((FSelFocus.PageIndex = FSelAnchor.PageIndex) and (FSelFocus.CharIndex < FSelAnchor.CharIndex)) then
+  begin
+    AStart := FSelFocus;
+    AEnd := FSelAnchor;
+  end
+  else
+  begin
+    AStart := FSelAnchor;
+    AEnd := FSelFocus;
+  end;
+end;
+
+function TPdfViewer.SelectionRangeOnPage(APageIndex, ACharCount: Integer; out AStart, ACount: Integer): Boolean;
+var
+  selStart, selEnd: TPdfTextPos;
+  last: Integer;
+begin
+  AStart := 0;
+  ACount := 0;
+  Result := False;
+  if not HasSelection or (ACharCount <= 0) then
+    exit;
+  OrderedSelection(selStart, selEnd);
+  if (APageIndex < selStart.PageIndex) or (APageIndex > selEnd.PageIndex) then
+    exit;
+  if APageIndex = selStart.PageIndex then
+    AStart := selStart.CharIndex;
+  last := ACharCount - 1;
+  if (APageIndex = selEnd.PageIndex) and (selEnd.CharIndex < last) then
+    last := selEnd.CharIndex;
+  if (AStart >= ACharCount) or (last < AStart) then
+    exit;
+  ACount := last - AStart + 1;
+  Result := True;
+end;
+
+procedure TPdfViewer.SelectWordOrLine(AItem: TPdfTextPageItem; ACharIndex: Integer; ALine: Boolean);
+var
+  sel: TPdfSelection;
+begin
+  sel := TPdfSelection.Create(AItem.FTextPage);
+  try
+    if ALine then
+      sel.SelectLine(ACharIndex)
+    else
+      sel.SelectWord(ACharIndex);
+    if sel.IsEmpty then
+      ClearSelection
+    else
+    begin
+      FSelAnchor := TextPos(AItem.FPageIndex, sel.StartIndex);
+      FSelFocus := TextPos(AItem.FPageIndex, sel.StartIndex + sel.Count - 1);
+    end;
+  finally
+    sel.Free;
+  end;
+end;
+
+function TPdfViewer.DeviceToPagePoint(APageIndex, AX, AY: Integer; out APdfX, APdfY: Double): Boolean;
+var
   scale: Double;
+  origin: TPoint;
 begin
   Result := False;
-  if FDocument = nil then
+  if (FDocument = nil) or (APageIndex < 0) or (APageIndex >= FDocument.PageCount) then
     exit;
-  page := FDocument.Pages[FPageIndex];
-  scale := FZoom * DPIScale;
+  scale := FLayout.PageScale(APageIndex);
   if scale <= 0 then
     exit;
-  APdfX := AX / scale;
-  APdfY := page.Height - (AY / scale);
+  origin := FLayout.PageOrigin(APageIndex);
+  APdfX := (AX - origin.X) / scale;
+  APdfY := FDocument.PageSizes[APageIndex].Height - ((AY - origin.Y) / scale);
   Result := True;
 end;
 
 function TPdfViewer.PageRectToClient(const APdfRect: TRectF): TRect;
+begin
+  Result := PageRectToClient(FPageIndex, APdfRect);
+end;
+
+function TPdfViewer.PageRectToClient(APageIndex: Integer; const APdfRect: TRectF): TRect;
 var
-  page: TPdfPage;
+  pageHeight: Double;
   scale: Double;
+  origin: TPoint;
 begin
   Result := Rect(0, 0, 0, 0);
-  if FDocument = nil then
+  if (FDocument = nil) or (APageIndex < 0) or (APageIndex >= FDocument.PageCount) then
     exit;
-  page := FDocument.Pages[FPageIndex];
-  scale := FZoom * DPIScale;
-  Result.Left := Round(APdfRect.Left * scale);
-  Result.Right := Round(APdfRect.Right * scale);
-  Result.Top := Round((page.Height - APdfRect.Top) * scale);
-  Result.Bottom := Round((page.Height - APdfRect.Bottom) * scale);
+  pageHeight := FDocument.PageSizes[APageIndex].Height;
+  scale := FLayout.PageScale(APageIndex);
+  origin := FLayout.PageOrigin(APageIndex);
+  Result.Left := origin.X + Round(APdfRect.Left * scale);
+  Result.Right := origin.X + Round(APdfRect.Right * scale);
+  Result.Top := origin.Y + Round((pageHeight - APdfRect.Top) * scale);
+  Result.Bottom := origin.Y + Round((pageHeight - APdfRect.Bottom) * scale);
 end;
 
 procedure TPdfViewer.PaintBoxMouseDown(Sender: TObject; Button: TMouseButton; Shift: TShiftState; X, Y: Integer);
 var
   pdfX, pdfY: Double;
-  textPage: TPdfTextPage;
+  item: TPdfTextPageItem;
   charIdx: Integer;
   linkIdx: Integer;
   now: QWord;
   clickCount: Integer;
+  pageIdx: Integer;
 begin
   SetFocus;
   if FDocument = nil then
     exit;
+  pageIdx := FLayout.PageAtPoint(X, Y);
   if Button = mbLeft then
   begin
     now := GetTickCount64;
@@ -1260,9 +2921,9 @@ begin
     FLastClickTime := now;
     FLastClickCount := clickCount;
     { Link hit-testing takes priority over text selection. }
-    if DeviceToPagePoint(X, Y, pdfX, pdfY) then
+    if DeviceToPagePoint(pageIdx, X, Y, pdfX, pdfY) then
     begin
-      linkIdx := LinkIndexAtPoint(pdfX, pdfY);
+      linkIdx := LinkIndexAtPoint(pageIdx, pdfX, pdfY);
       if linkIdx >= 0 then
       begin
         if Assigned(FOnLinkClick) then
@@ -1272,30 +2933,35 @@ begin
     end;
     if not FAllowTextSelection then
       exit;
-    textPage := EnsureTextPageForCurrentPage;
-    if textPage = nil then
+    if pageIdx < 0 then
+    begin
+      ClearSelection;
       exit;
-    if not DeviceToPagePoint(X, Y, pdfX, pdfY) then
+    end;
+    item := EnsureTextPage(pageIdx);
+    if item = nil then
       exit;
-    charIdx := textPage.CharIndexAtPos(pdfX, pdfY);
+    if not DeviceToPagePoint(pageIdx, X, Y, pdfX, pdfY) then
+      exit;
+    charIdx := item.FTextPage.CharIndexAtPos(pdfX, pdfY);
     if charIdx < 0 then
     begin
       ClearSelection;
       exit;
     end;
+    FPageTexts.Clear;
     case clickCount of
-      2: FSelection.SelectWord(charIdx);
+      2: SelectWordOrLine(item, charIdx, False);
       3: begin
-           FSelection.SelectLine(charIdx);
+           SelectWordOrLine(item, charIdx, True);
            FLastClickCount := 0;
          end;
     else
     begin
-      FSelectionAnchor := charIdx;
+      FSelAnchor := TextPos(pageIdx, charIdx);
+      FSelFocus := FSelAnchor;
       FSelecting := True;
-      FSelection.SelectRange(charIdx, 1);
-      FShownStart := charIdx;
-      FShownCount := 1;
+      FLastMouse := Point(X, Y);
     end;
     end;
     FPaintBox.Invalidate;
@@ -1309,69 +2975,115 @@ end;
 procedure TPdfViewer.ExtendSelectionTo(AX, AY: Integer; AForce: Boolean);
 var
   pdfX, pdfY: Double;
-  textPage: TPdfTextPage;
-  charIdx, startIdx, count: Integer;
+  item: TPdfTextPageItem;
+  pageIdx, position, charIdx: Integer;
+  focus: TPdfTextPos;
   now: QWord;
 begin
-  textPage := FTextPage;
-  if textPage = nil then
+  if not HasSelection or (FDocument = nil) then
     exit;
   now := GetTickCount64;
   if not AForce and ((now - FLastHitTest) < SELECT_HITTEST_MS) then
     exit;
   FLastHitTest := now;
-  if not DeviceToPagePoint(AX, AY, pdfX, pdfY) then
-    exit;
-  if AForce then
-    charIdx := textPage.CharIndexAtPos(pdfX, pdfY)
-  else
+  if FViewMode = vmContinuous then
   begin
-    if not textPage.Page.Document.Lock.TryEnter then
-      exit;
-    try
-      charIdx := textPage.CharIndexAtPos(pdfX, pdfY);
-    finally
-      textPage.Page.Document.Lock.Leave;
-    end;
-  end;
-  if charIdx < 0 then
-    exit;
-  if charIdx >= FSelectionAnchor then
-  begin
-    startIdx := FSelectionAnchor;
-    count := charIdx - FSelectionAnchor + 1;
+    if AY < 0 then
+      AY := 0;
+    if AY >= FPaintBox.Height then
+      AY := FPaintBox.Height - 1;
+    pageIdx := FLayout.PageNearY(AY, position);
   end
   else
   begin
-    startIdx := charIdx;
-    count := FSelectionAnchor - charIdx + 1;
+    pageIdx := FSelAnchor.PageIndex;
+    position := 0;
   end;
-  if (startIdx <> FShownStart) or (count <> FShownCount) then
+  if pageIdx < 0 then
+    exit;
+  if position < 0 then
+    focus := TextPos(pageIdx, 0)
+  else if position > 0 then
   begin
-    FSelection.SelectRange(startIdx, count);
-    FShownStart := startIdx;
-    FShownCount := count;
-    if AForce or ((now - FLastRedraw) >= SELECT_REDRAW_MS) then
-    begin
-      FLastRedraw := now;
-      FPaintBox.Invalidate;
+    // In the gap below pageIdx: the end of that page going down, the start of the next one going up.
+    if pageIdx >= FSelAnchor.PageIndex then
+      focus := TextPos(pageIdx, MaxInt)
+    else
+      focus := TextPos(pageIdx + 1, 0);
+  end
+  else
+  begin
+    if AForce then
+      FDocument.Lock.Enter
+    else if not FDocument.Lock.TryEnter then
+      exit;
+    try
+      item := EnsureTextPage(pageIdx);
+      if (item = nil) or not DeviceToPagePoint(pageIdx, AX, AY, pdfX, pdfY) then
+        exit;
+      charIdx := item.FTextPage.CharIndexAtPos(pdfX, pdfY);
+    finally
+      FDocument.Lock.Leave;
     end;
-    if Assigned(FOnTextSelected) then
-      FOnTextSelected(Self);
+    if charIdx < 0 then
+      exit;
+    focus := TextPos(pageIdx, charIdx);
   end;
+  if (focus.PageIndex = FSelFocus.PageIndex) and (focus.CharIndex = FSelFocus.CharIndex) then
+    exit;
+  FSelFocus := focus;
+  if AForce or ((now - FLastRedraw) >= SELECT_REDRAW_MS) then
+  begin
+    FLastRedraw := now;
+    FPaintBox.Invalidate;
+  end;
+  if Assigned(FOnTextSelected) then
+    FOnTextSelected(Self);
+end;
+
+procedure TPdfViewer.AutoScrollTimerTick(Sender: TObject);
+var
+  dy: Integer;
+begin
+  dy := 0;
+  if FLastMouse.Y < 0 then
+    dy := FLastMouse.Y
+  else if FLastMouse.Y >= FPaintBox.Height then
+    dy := FLastMouse.Y - FPaintBox.Height + 1;
+  if not FSelecting or (FViewMode <> vmContinuous) or (dy = 0) then
+  begin
+    FAutoScrollTimer.Enabled := False;
+    exit;
+  end;
+  FLayout.ScrollContentBy(0, dy);
+  ExtendSelectionTo(FLastMouse.X, FLastMouse.Y, False);
 end;
 
 procedure TPdfViewer.PaintBoxMouseMove(Sender: TObject; Shift: TShiftState; X, Y: Integer);
 var
   pdfX, pdfY: Double;
-  linkIdx: Integer;
+  linkIdx, pageIdx: Integer;
 begin
   if FSelecting then
+  begin
+    FLastMouse := Point(X, Y);
     ExtendSelectionTo(X, Y, False);
+    if FViewMode = vmContinuous then
+      FAutoScrollTimer.Enabled := (Y < 0) or (Y >= FPaintBox.Height);
+  end;
   if FDocument = nil then
     exit;
-  if DeviceToPagePoint(X, Y, pdfX, pdfY) then
-    linkIdx := LinkIndexAtPoint(pdfX, pdfY)
+  pageIdx := FLayout.PageAtPoint(X, Y);
+  if (pageIdx <> FLinkListPageIndex) and (FHoveredLinkIndex >= 0) then
+  begin
+    // FLinkList is about to be rebuilt for another page.
+    if Assigned(FOnLinkLeave) then
+      FOnLinkLeave(Self, FLinkList[FHoveredLinkIndex]);
+    FHoveredLinkIndex := -1;
+    FPaintBox.Invalidate;
+  end;
+  if DeviceToPagePoint(pageIdx, X, Y, pdfX, pdfY) then
+    linkIdx := LinkIndexAtPoint(pageIdx, pdfX, pdfY)
   else
     linkIdx := -1;
   if linkIdx = FHoveredLinkIndex then
@@ -1403,6 +3115,7 @@ procedure TPdfViewer.PaintBoxMouseUp(Sender: TObject; Button: TMouseButton; Shif
 begin
   if FSelecting then
   begin
+    FAutoScrollTimer.Enabled := False;
     ExtendSelectionTo(X, Y, True);
     FSelecting := False;
   end;
@@ -1425,87 +3138,45 @@ begin
       Key := 0;
     end;
   end;
+  if Key <> 0 then
+    FLayout.KeyDown(Key, Shift);
 end;
 
 procedure TPdfViewer.ZoomToFitWidth;
 var
-  page: TPdfPage;
-  fullW, fullH, availW: Integer;
-  newZoom, pixH: Double;
+  newZoom: Double;
 begin
   if FDocument = nil then
     exit;
-  page := FDocument.Pages[FPageIndex];
-  if page.Width > 0 then
-  begin
-    { ClientSizeWithoutBar, not ClientWidth/Height: those reflect scrollbars
-      from the PREVIOUS zoom, not the fit being computed now, causing
-      scrollbar thrashing (grow one, which eats into the width, which forces
-      the other). }
-    fullW := VertScrollBar.ClientSizeWithoutBar;
-    fullH := HorzScrollBar.ClientSizeWithoutBar;
-    newZoom := fullW / (page.Width * DPIScale);
-    pixH := page.Height * newZoom * DPIScale;
-    if (page.Height > 0) and (pixH > fullH) then
-    begin
-      availW := fullW - VertScrollBar.Size;
-      if availW > 0 then
-        newZoom := availW / (page.Width * DPIScale);
-    end;
+  if FLayout.FitZoom(zmFitWidth, newZoom) then
     Zoom := newZoom;
-  end;
   FZoomMode := zmFitWidth;
 end;
 
 procedure TPdfViewer.ZoomToFitHeight;
 var
-  page: TPdfPage;
-  fullW, fullH, availH: Integer;
-  newZoom, pixW: Double;
+  newZoom: Double;
 begin
   if FDocument = nil then
     exit;
-  page := FDocument.Pages[FPageIndex];
-  if page.Height > 0 then
-  begin
-    fullW := VertScrollBar.ClientSizeWithoutBar;
-    fullH := HorzScrollBar.ClientSizeWithoutBar;
-    newZoom := fullH / (page.Height * DPIScale);
-    pixW := page.Width * newZoom * DPIScale;
-    if (page.Width > 0) and (pixW > fullW) then
-    begin
-      availH := fullH - HorzScrollBar.Size;
-      if availH > 0 then
-        newZoom := availH / (page.Height * DPIScale);
-    end;
+  if FLayout.FitZoom(zmFitHeight, newZoom) then
     Zoom := newZoom;
-  end;
   FZoomMode := zmFitHeight;
+  if not FResizing then
+    FLayout.PageReselected;
 end;
 
 procedure TPdfViewer.ZoomToFitPage;
 var
-  page: TPdfPage;
-  fullW, fullH: Integer;
-  zw, zh: Double;
+  newZoom: Double;
 begin
   if FDocument = nil then
     exit;
-  page := FDocument.Pages[FPageIndex];
-  if (page.Width > 0) and (page.Height > 0) then
-  begin
-    { ClientSizeWithoutBar, not ClientWidth/Height, which may still be
-      narrowed by a scrollbar left over from a previous zoom mode. }
-    fullW := VertScrollBar.ClientSizeWithoutBar;
-    fullH := HorzScrollBar.ClientSizeWithoutBar;
-    zw := fullW / (page.Width * DPIScale);
-    zh := fullH / (page.Height * DPIScale);
-    if zw < zh then
-      Zoom := zw
-    else
-      Zoom := zh;
-  end;
+  if FLayout.FitZoom(zmFitPage, newZoom) then
+    Zoom := newZoom;
   FZoomMode := zmFitPage;
+  if not FResizing then
+    FLayout.PageReselected;
 end;
 
 procedure TPdfViewer.ZoomToActualSize;
@@ -1541,10 +3212,10 @@ begin
   if ABookmark.PageY <= 0 then // 0 (no vertical position set) means "top", not "scroll to raw 0"
     exit;
   page := FDocument.Pages[FPageIndex];
-  pixelY := Round((page.Height - ABookmark.PageY) * FZoom * DPIScale);
+  pixelY := Round((page.Height - ABookmark.PageY) * FLayout.PageScale(FPageIndex));
   if pixelY < 0 then
     pixelY := 0;
-  VertScrollBar.Position := pixelY;
+  FLayout.ScrollToPageY(FPageIndex, pixelY);
 end;
 
 procedure TPdfViewer.RefreshPage;
@@ -1553,11 +3224,13 @@ begin
     exit;
   ClearSelection;
   FHoveredLinkIndex := -1;
-  { -1 never matches a real page index, forcing text/link/render caches to rebuild on next use. }
-  FTextPageIndex := -1;
+  FTextPages.Clear;
+  // -1 never matches a real page index, forcing the link and render caches to rebuild on next use.
   FLinkListPageIndex := -1;
-  FCachedPageIndex := -1;
-  UpdatePaintBoxSize;
+  if FWorker <> nil then
+    FWorker.DiscardRenders;
+  FLayout.InvalidateRenders;
+  FLayout.UpdateLayout;
   FPaintBox.Invalidate;
 end;
 
@@ -1572,11 +3245,18 @@ end;
 
 procedure TPdfViewer.SelectAll;
 begin
-  if EnsureTextPageForCurrentPage = nil then
+  if (FDocument = nil) or (FPageIndex < 0) or (FPageIndex >= FDocument.PageCount) then
     exit;
-  FSelection.SelectRange(0, FTextPage.CharCount);
-  FShownStart := 0;
-  FShownCount := FTextPage.CharCount;
+  if FViewMode = vmContinuous then
+  begin
+    FSelAnchor := TextPos(0, 0);
+    FSelFocus := TextPos(FDocument.PageCount - 1, MaxInt);
+  end
+  else
+  begin
+    FSelAnchor := TextPos(FPageIndex, 0);
+    FSelFocus := TextPos(FPageIndex, MaxInt);
+  end;
   FPaintBox.Invalidate;
   if Assigned(FOnTextSelected) then
     FOnTextSelected(Self);
@@ -1585,36 +3265,37 @@ end;
 procedure TPdfViewer.SelectTextRange(AStartIndex, ACount: Integer);
 var
   bounds: TRectF;
-  page: TPdfPage;
   pixelY: Integer;
+  item: TPdfTextPageItem;
 begin
-  if EnsureTextPageForCurrentPage = nil then
+  item := EnsureTextPage(FPageIndex);
+  if item = nil then
     raise EPdfiumError.Create('SelectTextRange: no document/page loaded.');
-  if (AStartIndex < 0) or (ACount <= 0) or (AStartIndex + ACount > FTextPage.CharCount) then
+  if (AStartIndex < 0) or (ACount <= 0) or (AStartIndex + ACount > item.FCharCount) then
     raise EPdfiumError.Create(Format('SelectTextRange: range %d..%d is out of bounds for page %d (0..%d characters).',
-      [AStartIndex, AStartIndex + ACount - 1, FPageIndex, FTextPage.CharCount]));
-  FSelection.SelectRange(AStartIndex, ACount);
-  FShownStart := AStartIndex;
-  FShownCount := ACount;
+      [AStartIndex, AStartIndex + ACount - 1, FPageIndex, item.FCharCount]));
+  FSelAnchor := TextPos(FPageIndex, AStartIndex);
+  FSelFocus := TextPos(FPageIndex, AStartIndex + ACount - 1);
+  { Scroll so the top of the match is visible, the same PDF-space -> scrollbar
+    pixel conversion GotoBookmark uses. }
+  bounds := item.FTextPage.BoundsForRange(AStartIndex, ACount);
+  pixelY := Round((item.FPage.Height - bounds.Top) * FLayout.PageScale(FPageIndex));
+  if pixelY < 0 then
+    pixelY := 0;
   FPaintBox.Invalidate;
   if Assigned(FOnTextSelected) then
     FOnTextSelected(Self);
-  { Scroll so the top of the match is visible, the same PDF-space -> scrollbar
-    pixel conversion GotoBookmark uses. }
-  bounds := FTextPage.BoundsForRange(AStartIndex, ACount);
-  page := FDocument.Pages[FPageIndex];
-  pixelY := Round((page.Height - bounds.Top) * FZoom * DPIScale);
-  if pixelY < 0 then
-    pixelY := 0;
-  VertScrollBar.Position := pixelY;
+  FLayout.ScrollToPageY(FPageIndex, pixelY);
 end;
 
 procedure TPdfViewer.ClearSelection;
 begin
-  FShownStart := -1;
-  FShownCount := 0;
-  if FSelection <> nil then
-    FSelection.Clear;
+  FSelAnchor := TextPos(-1, 0);
+  FSelFocus := FSelAnchor;
+  if FAutoScrollTimer <> nil then
+    FAutoScrollTimer.Enabled := False;
+  if FPageTexts <> nil then
+    FPageTexts.Clear;
   if FPaintBox <> nil then
     FPaintBox.Invalidate;
 end;

@@ -151,6 +151,9 @@ constructor TPdfThumbnailPanel.Create(AOwner: TComponent);
 begin
   inherited Create(AOwner);
   AutoScroll := False;
+  // Without Tracking LCL ignores SB_THUMBTRACK, so dragging the thumb would scroll only on release.
+  HorzScrollBar.Tracking := True;
+  VertScrollBar.Tracking := True;
   FThumbnailWidth := 120;
   FMarginHorizontal := 8;
   FMarginVertical := 8;
@@ -608,24 +611,16 @@ begin
 end;
 
 procedure TPdfThumbnailPanel.UpdateScrollPages;
-var
-  vertScale, horzScale: Double;
 begin
   if FPaintBox = nil then
     exit;
-  if FOrientation = toVertical then
-  begin
-    vertScale := FMainScale;
-    horzScale := FCrossScale;
-  end
-  else
-  begin
-    vertScale := FCrossScale;
-    horzScale := FMainScale;
-  end;
-  { Self.ClientWidth/Height, not FPaintBox's - see GetVisibleRange. }
-  VertScrollBar.Page := Round(ClientHeight / vertScale);
-  HorzScrollBar.Page := Round(ClientWidth / horzScale);
+  { Self.ClientWidth/Height, not FPaintBox's - see GetVisibleRange. The native maximum is
+    Range - client size; a smaller Page lets LCL accept positions the widgetset clamps. }
+  VertScrollBar.Page := ClientHeight;
+  HorzScrollBar.Page := ClientWidth;
+  // SetPage does not clamp Position.
+  VertScrollBar.Position := VertScrollBar.Position;
+  HorzScrollBar.Position := HorzScrollBar.Position;
 end;
 
 procedure TPdfThumbnailPanel.DoOnResize;

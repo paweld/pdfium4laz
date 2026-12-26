@@ -1,10 +1,10 @@
 object MainF: TMainF
   Left = 230
-  Height = 593
+  Height = 617
   Top = 75
   Width = 1062
   Caption = 'Pdfium4Laz Viewer'
-  ClientHeight = 593
+  ClientHeight = 617
   ClientWidth = 1062
   KeyPreview = True
   LCLVersion = '5.99.0.0'
@@ -14,7 +14,7 @@ object MainF: TMainF
   object Panel3: TPanel
     Left = 0
     Height = 42
-    Top = 551
+    Top = 575
     Width = 1062
     Align = alBottom
     BevelOuter = bvNone
@@ -225,12 +225,12 @@ object MainF: TMainF
   end
   object Panel1: TPanel
     Left = 0
-    Height = 79
+    Height = 103
     Top = 472
     Width = 1062
     Align = alBottom
     BevelOuter = bvNone
-    ClientHeight = 79
+    ClientHeight = 103
     ClientWidth = 1062
     TabOrder = 2
     object chbCenter: TCheckBox
@@ -292,6 +292,19 @@ object MainF: TMainF
       State = cbChecked
       TabOrder = 2
       OnChange = chbShowThumbChange
+    end
+    object chbContinuous: TCheckBox
+      AnchorSideLeft.Control = chbShowThumb
+      AnchorSideTop.Control = chbShowThumb
+      AnchorSideTop.Side = asrBottom
+      Left = 8
+      Height = 21
+      Top = 74
+      Width = 125
+      BorderSpacing.Top = 12
+      Caption = 'Continuous view'
+      TabOrder = 5
+      OnChange = chbContinuousChange
     end
     object Label4: TLabel
       AnchorSideLeft.Control = Label1

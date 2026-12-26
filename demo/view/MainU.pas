@@ -32,6 +32,7 @@ type
     chbMatchCase: TCheckBox;
     chbCenter: TCheckBox;
     chbShowThumb: TCheckBox;
+    chbContinuous: TCheckBox;
     cbZoomMode: TComboBox;
     clbTSColor: TColorButton;
     clbBGColor: TColorButton;
@@ -96,6 +97,7 @@ type
     procedure clbColorChanged(Sender: TObject);
     procedure chbCenterChange(Sender: TObject);
     procedure chbShowThumbChange(Sender: TObject);
+    procedure chbContinuousChange(Sender: TObject);
     procedure cbZoomModeChange(Sender: TObject);
     procedure FormCreate(Sender: TObject);
     procedure FormDestroy(Sender: TObject);
@@ -154,6 +156,7 @@ const
 var
   FBookmarks: TPdfBookmarkTree = nil;
   FBookmarkSyncing: Boolean = False;
+  FPageNoSyncing: Boolean = False;
   FBookmarkPageWidth: Integer = 0;
   FSearchInstance: TPdfSearch = nil;
   FSearchTextPage: TPdfTextPage = nil;
@@ -265,6 +268,13 @@ end;
 
 procedure TMainF.PdfViewer1PageChanged(Sender: TObject);
 begin
+  // Assigning the same PageIndex back would scroll the continuous view to the page top.
+  FPageNoSyncing := True;
+  try
+    sePageNo.Value := PdfViewer1.PageIndex + 1;
+  finally
+    FPageNoSyncing := False;
+  end;
   PdfThumbnailPanel1.SelectedIndex := PdfViewer1.PageIndex;
   PdfThumbnailPanel1.ScrollToPage(PdfViewer1.PageIndex);
   SyncBookmarkToPage(PdfViewer1.PageIndex);
@@ -437,6 +447,13 @@ begin
   end
   else
   begin
+    // The focused continuous view scrolls with these keys itself.
+    if (PdfViewer1.ViewMode = vmContinuous) and PdfViewer1.Focused then
+    begin
+      case Key of
+        VK_PRIOR, VK_NEXT, VK_HOME, VK_END: exit;
+      end;
+    end;
     case Key of
       VK_F3:
         begin
@@ -566,6 +583,14 @@ begin
     PdfThumbnailPanel1.Document := nil;
 end;
 
+procedure TMainF.chbContinuousChange(Sender: TObject);
+begin
+  if chbContinuous.Checked then
+    PdfViewer1.ViewMode := vmContinuous
+  else
+    PdfViewer1.ViewMode := vmSinglePage;
+end;
+
 procedure TMainF.cbZoomModeChange(Sender: TObject);
 begin
   if PdfViewer1.ZoomMode <> zmManual then
@@ -665,6 +690,8 @@ end;
 
 procedure TMainF.sePageNoChange(Sender: TObject);
 begin
+  if FPageNoSyncing then
+    exit;
   if sePageNo.Value <= PdfViewer1.Document.PageCount then
     PdfViewer1.PageIndex := sePageNo.Value - 1
   else

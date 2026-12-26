@@ -122,6 +122,8 @@ type
       changes - the next Pages[AIndex] for any index reloads a fresh
       handle for whatever now sits at that index. }
     procedure MovePages(const AIndices: array of Integer; ADestIndex: Integer);
+    // A page outside the Pages cache, loaded on every call - the caller owns and frees it.
+    function LoadPage(AIndex: Integer): TPdfPage;
     { PDF/A-3 conformance level declared in the XMP metadata and confirmed by
       the structural prerequisites (see CosCheckPdfA3); pdfaNone with
       AReason otherwise. Not a full content validation (colors, ...). }
@@ -746,6 +748,13 @@ begin
     end;
   Result := TPdfPage.Create(Self, AIndex);
   FPages.Add(Result);
+end;
+
+function TPdfDocument.LoadPage(AIndex: Integer): TPdfPage;
+begin
+  if (AIndex < 0) or (AIndex >= PageCount) then
+    raise EPdfiumError.Create(Format('LoadPage: page index %d is out of range (0..%d).', [AIndex, PageCount - 1]));
+  Result := TPdfPage.Create(Self, AIndex);
 end;
 
 procedure TPdfDocument.MovePages(const AIndices: array of Integer; ADestIndex: Integer);

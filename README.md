@@ -10,7 +10,7 @@ external tools - only the PDFium shared library is required.
 
 The package contains **2 visual components** (installed on the **PDFium** tab of the component palette):
 
-- **TPdfViewer** - a scrollable single-page viewer with background (threaded) rendering, zoom modes
+- **TPdfViewer** - a scrollable viewer (single page or continuous) with background (threaded) rendering, zoom modes
   (manual, fit width, fit height, fit page), text selection with mouse and keyboard (Ctrl+A, Ctrl+C),
   clickable links, bookmark navigation, an optional color scheme (e.g. dark mode) and image color inversion.
 - **TPdfThumbnailPanel** - a page thumbnail strip (vertical or horizontal) rendered in a background thread,
@@ -65,7 +65,7 @@ If you use printing (`PdfiumPrint` unit), add the standard **Printer4Lazarus** p
 
 ## Demos
 
-- `demo/view` - viewer: page view, thumbnails, bookmarks, search, text, images, attachments, printing, color scheme
+- `demo/view` - viewer: single page and continuous view, thumbnails, bookmarks, search, text, images, attachments, printing, color scheme
 - `demo/edit` - editing tools: merge, split, move pages, attachments, PDF version
 
 ## License and author
@@ -222,6 +222,24 @@ end;
 ```
 
 Dark mode: set `UseColorScheme := True` and the `Scheme*Color` properties on both components.
+
+Continuous view - all pages one below the other, `PageGap` pixels (default 8) around and between them:
+
+```pascal
+PdfViewer1.ViewMode := vmContinuous;  // vmSinglePage is the default
+```
+
+- Switching the mode keeps the document, `PageIndex`, `Zoom` and `ZoomMode`, clears the text selection
+  and scrolls to the top of the current page.
+- While scrolling, `PageIndex` follows the page that takes most of the view and `OnPageChanged` fires.
+  Assigning `PageIndex` (also the same value) scrolls to the top of that page, so do not write it back
+  from `OnPageChanged`.
+- Text selection can span pages: dragging past the top or bottom edge scrolls the view, `SelectAll` (Ctrl+A)
+  selects the whole document and `SelectedText` joins pages with `LineEnding`. `SelectTextRange` works on `PageIndex`.
+- Only the visible pages and their neighbours are rendered; page sizes are read without loading the pages,
+  so large documents open quickly. Rendered pages are kept in a cache of about 128 MB of pixels.
+- When the viewer has focus, arrow keys, PgUp/PgDn and Home/End scroll the view (unless the form already handled them).
+- In `OnAfterPaint`, use `PageRectToClient(APageIndex, ARect)` to convert a rectangle on any visible page.
 
 To render a page without the viewer (e.g. to save it as an image):
 
