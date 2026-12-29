@@ -146,7 +146,8 @@ type
     function VisibleRange(ATop, AHeight: Integer; out AFirst, ALast: Integer): Boolean;
     function MostVisiblePage(ATop, AHeight: Integer): Integer;
     // Native scrollbar range for AExtent pixels; AScale maps scrollbar positions back to pixels.
-    class function ScrollRange(AExtent, AViewportExtent: Integer; out AScale: Double): Integer;
+    // AMaxRange 0: the default limit.
+    class function ScrollRange(AExtent, AViewportExtent: Integer; out AScale: Double; AMaxRange: Integer = 0): Integer;
     property ContentWidth: Integer read FContentWidth;
     property ContentHeight: Integer read FContentHeight;
   end;
@@ -168,8 +169,8 @@ type
     procedure PageReselected; virtual;
     procedure KeyDown(var AKey: Word; AShift: TShiftState); virtual;
     procedure ScrollToPageY(APageIndex, APixelY: Integer); virtual; abstract;
-    // False lets TScrollBox scroll its child controls as usual.
-    function HandleScroll: Boolean; virtual;
+    // Called from TPdfViewer.ScrollBy after the widgetset has scrolled.
+    procedure HandleScroll; virtual;
     // -1 when no page is under the point (paint box coordinates).
     function PageAtPoint(AX, AY: Integer): Integer; virtual; abstract;
     function PageOrigin(APageIndex: Integer): TPoint; virtual; abstract;
@@ -184,6 +185,8 @@ type
     // Page at or above AY (paint box coordinates); APosition: -1 above it, 0 within its height, 1 below it.
     function PageNearY(AY: Integer; out APosition: Integer): Integer; virtual;
     procedure ScrollContentBy(ADX, ADY: Integer); virtual;
+    // True when the wheel was handled here instead of by the widgetset.
+    function MouseWheel(AWheelDelta: Integer): Boolean; virtual;
   end;
 
   TPdfViewer = class(TScrollBox)
@@ -224,6 +227,7 @@ type
     FLinkList: TPdfLinkList;
     FLinkListPageIndex: Integer;
     FHoveredLinkIndex: Integer;
+    FWSScrollX, FWSScrollY: Integer;
 
     FTextPages: TPdfTextPageItemList;
     FPageTexts: TPdfPageTextMap;
@@ -245,6 +249,7 @@ type
     procedure SetViewMode(AValue: TPdfViewMode);
     procedure SetPageGap(AValue: Integer);
     procedure ApplyViewMode;
+    procedure SyncWSScroll;
     procedure ApplyZoomMode;
     procedure SetBackgroundColor(AValue: TColor);
     procedure SetPageBorderColor(AValue: TColor);
@@ -283,7 +288,9 @@ type
     procedure PaintBoxMouseUp(Sender: TObject; Button: TMouseButton; Shift: TShiftState; X, Y: Integer);
     procedure PaintBoxMouseLeave(Sender: TObject);
   protected
+    procedure CreateWnd; override;
     procedure KeyDown(var Key: Word; Shift: TShiftState); override;
+    function DoMouseWheel(Shift: TShiftState; WheelDelta: Integer; MousePos: TPoint): Boolean; override;
     procedure Resize; override;
     procedure Loaded; override;
     procedure SetCursor(Value: TCursor); override;
@@ -380,6 +387,9 @@ procedure Register;
 
 implementation
 
+uses
+  Math, InterfaceBase, LCLPlatformDef;
+
 type
   TRenderReadyNotifier = class
   private
@@ -451,6 +461,8 @@ type
     FPageScale: Double;
     FScrollingFromCode: Boolean;
     FSavedHTracking, FSavedVTracking: Boolean;
+    FPendingWheelY: Integer;
+    FWheelQueued: Boolean;
     function ScrollX: Integer;
     function ScrollY: Integer;
     procedure ClampScroll(var AX, AY: Integer);
@@ -464,6 +476,7 @@ type
     procedure RequestRenders(AFirst, ALast: Integer);
     procedure TrimCache;
     procedure UpdatePageFromScroll;
+    procedure ApplyPendingWheel(AData: PtrInt);
   public
     constructor Create(AViewer: TPdfViewer);
     destructor Destroy; override;
@@ -476,7 +489,7 @@ type
     procedure PageReselected; override;
     procedure KeyDown(var AKey: Word; AShift: TShiftState); override;
     procedure ScrollToPageY(APageIndex, APixelY: Integer); override;
-    function HandleScroll: Boolean; override;
+    procedure HandleScroll; override;
     function PageAtPoint(AX, AY: Integer): Integer; override;
     function PageOrigin(APageIndex: Integer): TPoint; override;
     function PageScale(APageIndex: Integer): Double; override;
@@ -488,6 +501,7 @@ type
     function VisiblePages(out AFirst, ALast: Integer): Boolean; override;
     function PageNearY(AY: Integer; out APosition: Integer): Integer; override;
     procedure ScrollContentBy(ADX, ADY: Integer); override;
+    function MouseWheel(AWheelDelta: Integer): Boolean; override;
   end;
 
   TPaintBoxAccess = class(TPaintBox);
@@ -498,6 +512,30 @@ const
   CONTINUOUS_CACHE_LIMIT_BYTES = 128 * 1024 * 1024;
   KEY_SCROLL_STEP = 40;
   AUTO_SCROLL_MS = 30;
+  // gtk2 scrolls a GtkLayout as tall as the Range; at 32000 every step is slow on a real display.
+  GTK2_MAX_SCROLL_RANGE = 4000;
+
+function IsGtk2: Boolean;
+begin
+  Result := WidgetSet.LCLPlatform = lpGtk2;
+end;
+
+// qt and gtk2 add up the ScrollBy deltas themselves; LCL can change Position there without calling ScrollBy.
+function WidgetsetSumsScrollBy: Boolean;
+var
+  name: String;
+begin
+  name := LCLPlatformDisplayNames[WidgetSet.LCLPlatform];
+  Result := (name = 'gtk2') or (name = 'qt') or (name = 'qt5') or (name = 'qt6');
+end;
+
+function NativeScrollRange: Integer;
+begin
+  if IsGtk2 then
+    Result := GTK2_MAX_SCROLL_RANGE
+  else
+    Result := MAX_NATIVE_SCROLL_RANGE;
+end;
 
 function TextPos(APageIndex, ACharIndex: Integer): TPdfTextPos;
 begin
@@ -1103,16 +1141,18 @@ begin
   end;
 end;
 
-class function TPdfContinuousGeometry.ScrollRange(AExtent, AViewportExtent: Integer; out AScale: Double): Integer;
+class function TPdfContinuousGeometry.ScrollRange(AExtent, AViewportExtent: Integer; out AScale: Double; AMaxRange: Integer): Integer;
 begin
-  if AExtent <= MAX_NATIVE_SCROLL_RANGE then
+  if AMaxRange <= 0 then
+    AMaxRange := MAX_NATIVE_SCROLL_RANGE;
+  if AExtent <= AMaxRange then
   begin
     Result := AExtent;
     AScale := 1.0;
   end
   else
   begin
-    Result := MAX_NATIVE_SCROLL_RANGE;
+    Result := AMaxRange;
     // Win32 clamps Position to (Range - raw client size), not (Range - Page).
     if AViewportExtent < Result then
       AScale := (AExtent - AViewportExtent) / (Result - AViewportExtent)
@@ -1145,9 +1185,8 @@ procedure TPdfViewLayout.KeyDown(var AKey: Word; AShift: TShiftState);
 begin
 end;
 
-function TPdfViewLayout.HandleScroll: Boolean;
+procedure TPdfViewLayout.HandleScroll;
 begin
-  Result := False;
 end;
 
 function TPdfViewLayout.PageScale(APageIndex: Integer): Double;
@@ -1170,6 +1209,11 @@ end;
 
 procedure TPdfViewLayout.ScrollContentBy(ADX, ADY: Integer);
 begin
+end;
+
+function TPdfViewLayout.MouseWheel(AWheelDelta: Integer): Boolean;
+begin
+  Result := False;
 end;
 
 { TPdfSinglePageLayout }
@@ -1428,6 +1472,7 @@ end;
 
 destructor TPdfContinuousLayout.Destroy;
 begin
+  Application.RemoveAsyncCalls(Self);
   FLastRequest.Free;
   FBitmaps.Free;
   FGeometry.Free;
@@ -1578,8 +1623,8 @@ begin
   FGeometry.Build(FPageScale, FViewer.FPageGap);
   FScrollingFromCode := True;
   try
-    FViewer.VertScrollBar.Range := TPdfContinuousGeometry.ScrollRange(FGeometry.ContentHeight, viewH, FVScale);
-    FViewer.HorzScrollBar.Range := TPdfContinuousGeometry.ScrollRange(FGeometry.ContentWidth, viewW, FHScale);
+    FViewer.VertScrollBar.Range := TPdfContinuousGeometry.ScrollRange(FGeometry.ContentHeight, viewH, FVScale, NativeScrollRange);
+    FViewer.HorzScrollBar.Range := TPdfContinuousGeometry.ScrollRange(FGeometry.ContentWidth, viewW, FHScale, NativeScrollRange);
     // The native maximum is Range - client size; a smaller Page lets LCL accept positions the widgetset clamps.
     FViewer.VertScrollBar.Page := viewH;
     FViewer.HorzScrollBar.Page := viewW;
@@ -1787,7 +1832,7 @@ begin
     FViewer.FOnPageChanged(FViewer);
 end;
 
-function TPdfContinuousLayout.HandleScroll: Boolean;
+procedure TPdfContinuousLayout.HandleScroll;
 begin
   if not FScrollingFromCode then
   begin
@@ -1797,8 +1842,12 @@ begin
   end;
   PinPaintBox;
   if not FScrollingFromCode then
+  begin
     UpdatePageFromScroll;
-  Result := True;
+    // gtk2 shifts the old pixels by the scrollbar step, not the content step, and repaints only after scrolling stops.
+    if IsGtk2 then
+      FViewer.FPaintBox.Update;
+  end;
 end;
 
 procedure TPdfContinuousLayout.PageIndexChanged;
@@ -2008,6 +2057,37 @@ procedure TPdfContinuousLayout.ScrollContentBy(ADX, ADY: Integer);
 begin
   ScrollContentTo(ScrollX + ADX, ScrollY + ADY);
   UpdatePageFromScroll;
+end;
+
+{ gtk2 only, because of GTK2_MAX_SCROLL_RANGE: the same content step gtk2 takes with the default range.
+  Wheel events are summed and applied once the pending input is handled: a step takes longer on gtk2
+  than the interval between wheel events, which kept the view scrolling after the wheel stopped. }
+function TPdfContinuousLayout.MouseWheel(AWheelDelta: Integer): Boolean;
+var
+  scale: Double;
+begin
+  Result := IsGtk2 and (FGeometry.PageCount > 0);
+  if not Result then
+    exit;
+  TPdfContinuousGeometry.ScrollRange(FGeometry.ContentHeight, FViewer.ClientHeight, scale);
+  Inc(FPendingWheelY, Round(Power(FViewer.ClientHeight, 2 / 3) * scale * AWheelDelta / 120));
+  if FWheelQueued then
+    exit;
+  FWheelQueued := True;
+  Application.QueueAsyncCall(@ApplyPendingWheel, 0);
+end;
+
+procedure TPdfContinuousLayout.ApplyPendingWheel(AData: PtrInt);
+var
+  dy: Integer;
+begin
+  FWheelQueued := False;
+  dy := FPendingWheelY;
+  FPendingWheelY := 0;
+  if dy = 0 then
+    exit;
+  ScrollContentBy(0, -dy);
+  FViewer.FPaintBox.Update;
 end;
 
 procedure TPdfContinuousLayout.InvalidateRenders;
@@ -2596,6 +2676,7 @@ begin
   FLayout.Activate;
   FLayout.UpdateLayout;
   FLayout.PageIndexChanged;
+  SyncWSScroll;
   FPaintBox.Invalidate;
 end;
 
@@ -2621,15 +2702,53 @@ begin
     FPaintBox.Cursor := Value;
 end;
 
+// qt and gtk2 apply the scroll offset to painting only through the widgetset's own ScrollBy.
 procedure TPdfViewer.ScrollBy(DeltaX, DeltaY: Integer);
 begin
-  if (FLayout = nil) or not FLayout.HandleScroll then
+  if HandleAllocated then
+  begin
     inherited ScrollBy(DeltaX, DeltaY);
+    Inc(FWSScrollX, DeltaX);
+    Inc(FWSScrollY, DeltaY);
+    SyncWSScroll;
+  end;
+  if FLayout <> nil then
+    FLayout.HandleScroll;
+end;
+
+// Brings the widgetset's own sum of ScrollBy deltas back in line with the scrollbar positions.
+procedure TPdfViewer.SyncWSScroll;
+var
+  dx, dy: Integer;
+begin
+  if not HandleAllocated or not WidgetsetSumsScrollBy then
+    exit;
+  dx := -HorzScrollBar.Position - FWSScrollX;
+  dy := -VertScrollBar.Position - FWSScrollY;
+  if (dx = 0) and (dy = 0) then
+    exit;
+  inherited ScrollBy(dx, dy);
+  FWSScrollX := -HorzScrollBar.Position;
+  FWSScrollY := -VertScrollBar.Position;
+end;
+
+procedure TPdfViewer.CreateWnd;
+begin
+  inherited CreateWnd;
+  FWSScrollX := -HorzScrollBar.Position;
+  FWSScrollY := -VertScrollBar.Position;
+end;
+
+function TPdfViewer.DoMouseWheel(Shift: TShiftState; WheelDelta: Integer; MousePos: TPoint): Boolean;
+begin
+  Result := inherited DoMouseWheel(Shift, WheelDelta, MousePos);
+  if not Result and (FLayout <> nil) and not (ssShift in Shift) then
+    Result := FLayout.MouseWheel(WheelDelta);
 end;
 
 procedure TPdfViewer.HandleRenderReady(ABitmap: TBitmap; APageIndex: Integer; AZoom: Double; APixelW, APixelH: Integer; const AScheme: TPdfColorScheme);
 begin
-  FLayout.RenderReady(ABitmap, APageIndex, AZoom, APixelW, APixelH, AScheme);
+  FLayout.RenderReady(PdfDisplayBitmap(ABitmap), APageIndex, AZoom, APixelW, APixelH, AScheme);
 end;
 
 procedure TPdfViewer.PaintBoxPaint(Sender: TObject);

@@ -23,6 +23,11 @@ type
 { Caller retains ownership of AFpdfBitmap and must destroy it with FPDFBitmap_Destroy. }
 function PdfiumBitmapToTBitmap(AFpdfBitmap: FPDF_BITMAP): TBitmap;
 
+// gtk2 draws a 32-bit bitmap with per-pixel alpha several times slower than an opaque 24-bit one.
+function PdfDisplayBitmapNeeded: Boolean;
+// Main thread only. On gtk2 frees ABitmap and returns an opaque pf24bit copy, elsewhere returns ABitmap.
+function PdfDisplayBitmap(ABitmap: TBitmap): TBitmap;
+
 { Always repaints the real image even when AInvert is False, to work around
   a confirmed PDFium bug: FPDF_RenderPageBitmapWithColorScheme_Start can
   substitute a flat fill color for some images instead of drawing them.
@@ -34,6 +39,24 @@ procedure CompositeImagePixels(ADestBitmap: TBitmap; ADestRect: TRect; ASrcBitma
   APageWidth, APageHeight: Double; AJobW, AJobH: Integer; AInvert: Boolean);
 
 implementation
+
+uses
+  InterfaceBase, LCLPlatformDef;
+
+type
+  TBitmapAccess = class(TBitmap);
+
+// LCL gtk2 before May 2026 treats 32-bit data with an empty mask as RGB without alpha (stripes, wrong colors).
+procedure DropRawImageMask(ABitmap: TBitmap);
+var
+  img: PRawImage;
+begin
+  img := TBitmapAccess(ABitmap).GetRawImagePtr;
+  FreeMem(img^.Mask);
+  img^.Mask := nil;
+  img^.MaskSize := 0;
+  img^.Description.MaskBitsPerPixel := 0;
+end;
 
 { Fallback for widgetsets whose pf32bit bitmaps are not 32 bits per pixel. }
 function PdfiumBitmapViaIntfImage(AFpdfBitmap: FPDF_BITMAP): TBitmap;
@@ -140,6 +163,7 @@ begin
     fastCopy := (bi = 0) and (gi = 1) and (ri = 2) and (ai = 3) and ((fmt = FPDFBitmap_BGRA) or (fmt = FPDFBitmap_BGRx));
     Result.BeginUpdate(False);
     try
+      DropRawImageMask(Result);
       img := Result.RawImage;
       for y := 0 to h - 1 do
       begin
@@ -343,6 +367,90 @@ begin
   finally
     destImg.Free;
   end;
+end;
+
+function PdfDisplayBitmapNeeded: Boolean;
+begin
+  Result := WidgetSet.LCLPlatform = lpGtk2;
+end;
+
+function PixelByte(const ADesc: TRawImageDescription; AShift: Byte): Integer;
+begin
+  Result := AShift div 8;
+  if ADesc.ByteOrder = riboMSBFirst then
+    Result := ADesc.BitsPerPixel div 8 - 1 - Result;
+end;
+
+function IsByteRgb(const ADesc: TRawImageDescription): Boolean;
+begin
+  Result := (ADesc.Format = ricfRGBA) and ((ADesc.BitsPerPixel = 24) or (ADesc.BitsPerPixel = 32)) and
+    (ADesc.RedPrec = 8) and (ADesc.GreenPrec = 8) and (ADesc.BluePrec = 8);
+end;
+
+// Copies the pixels directly: drawing a bitmap with alpha onto another canvas is even slower on gtk2.
+function PdfDisplayBitmap(ABitmap: TBitmap): TBitmap;
+var
+  srcImg, dstImg: TRawImage;
+  srcBpp, dstBpp, sr, sg, sb, dr, dg, db, x, y, w, h: Integer;
+  srcRow, dstRow: PByte;
+begin
+  Result := ABitmap;
+  if (ABitmap = nil) or not PdfDisplayBitmapNeeded then
+    exit;
+  srcImg := ABitmap.RawImage;
+  if not IsByteRgb(srcImg.Description) or (srcImg.Data = nil) then
+    exit;
+  w := ABitmap.Width;
+  h := ABitmap.Height;
+  Result := TBitmap.Create;
+  try
+    Result.PixelFormat := pf24bit;
+    Result.SetSize(w, h);
+    if not IsByteRgb(Result.RawImage.Description) or (Result.RawImage.Data = nil) then
+    begin
+      Result.Free;
+      Result := ABitmap;
+      exit;
+    end;
+    Result.BeginUpdate(False);
+    try
+      DropRawImageMask(Result);
+      dstImg := Result.RawImage;
+      srcBpp := srcImg.Description.BitsPerPixel div 8;
+      dstBpp := dstImg.Description.BitsPerPixel div 8;
+      sr := PixelByte(srcImg.Description, srcImg.Description.RedShift);
+      sg := PixelByte(srcImg.Description, srcImg.Description.GreenShift);
+      sb := PixelByte(srcImg.Description, srcImg.Description.BlueShift);
+      dr := PixelByte(dstImg.Description, dstImg.Description.RedShift);
+      dg := PixelByte(dstImg.Description, dstImg.Description.GreenShift);
+      db := PixelByte(dstImg.Description, dstImg.Description.BlueShift);
+      for y := 0 to h - 1 do
+      begin
+        if srcImg.Description.LineOrder = riloBottomToTop then
+          srcRow := srcImg.GetLineStart(h - 1 - y)
+        else
+          srcRow := srcImg.GetLineStart(y);
+        if dstImg.Description.LineOrder = riloBottomToTop then
+          dstRow := dstImg.GetLineStart(h - 1 - y)
+        else
+          dstRow := dstImg.GetLineStart(y);
+        for x := 0 to w - 1 do
+        begin
+          dstRow[dr] := srcRow[sr];
+          dstRow[dg] := srcRow[sg];
+          dstRow[db] := srcRow[sb];
+          Inc(srcRow, srcBpp);
+          Inc(dstRow, dstBpp);
+        end;
+      end;
+    finally
+      Result.EndUpdate(False);
+    end;
+  except
+    Result.Free;
+    raise;
+  end;
+  ABitmap.Free;
 end;
 
 end.

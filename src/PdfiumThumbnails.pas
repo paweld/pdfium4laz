@@ -28,6 +28,9 @@ type
     FMarginHorizontal: Integer;
     FMarginVertical: Integer;
     FOrientation: TPdfThumbOrientation;
+    FWSScrollX, FWSScrollY: Integer;
+    FPendingWheel: Integer;
+    FWheelQueued: Boolean;
     FSelectedIndex: Integer;
     FSelectedBorderColor: TColor;
     FBackgroundColor: TColor;
@@ -72,7 +75,10 @@ type
     function MainPadding: Integer;
     function CrossPadding: Integer;
     function CellRect(APageIndex: Integer): TRect;
-    function ClampedRange(AExtent, AViewportExtent: Integer; out AScale: Double): Integer;
+    // AMaxRange 0: the limit of the current widgetset.
+    function ClampedRange(AExtent, AViewportExtent: Integer; out AScale: Double; AMaxRange: Integer = 0): Integer;
+    function MainAxisWheel(AWheelDelta: Integer): Boolean;
+    procedure ApplyPendingWheel(AData: PtrInt);
     function MainAxisScrollPos: Integer;
     procedure SetMainAxisScrollPos(AValue: Integer);
     function CrossAxisScrollPos: Integer;
@@ -86,7 +92,10 @@ type
     procedure PaintBoxPaint(Sender: TObject);
     procedure PaintBoxMouseDown(Sender: TObject; Button: TMouseButton; Shift: TShiftState; X, Y: Integer);
   protected
+    procedure CreateWnd; override;
     procedure DoOnResize; override;
+    function DoMouseWheel(Shift: TShiftState; WheelDelta: Integer; MousePos: TPoint): Boolean; override;
+    function DoMouseWheelHorz(Shift: TShiftState; WheelDelta: Integer; MousePos: TPoint): Boolean; override;
     property Color;
   public
     constructor Create(AOwner: TComponent); override;
@@ -138,6 +147,9 @@ procedure Register;
 
 implementation
 
+uses
+  Math, InterfaceBase, LCLPlatformDef;
+
 type
   TPaintBoxAccess = class(TPaintBox);
 
@@ -146,6 +158,22 @@ const
   { KNOWN QUIRK: Windows' native scrollbar hangs the calling thread above
     roughly Range=100000 (with a background render thread active). }
   MAX_NATIVE_SCROLL_RANGE = 32000;
+  // See GTK2_MAX_SCROLL_RANGE in PdfiumViewer.pas.
+  GTK2_MAX_SCROLL_RANGE = 4000;
+
+function IsGtk2: Boolean;
+begin
+  Result := WidgetSet.LCLPlatform = lpGtk2;
+end;
+
+// qt and gtk2 add up the ScrollBy deltas themselves; LCL can change Position there without calling ScrollBy.
+function WidgetsetSumsScrollBy: Boolean;
+var
+  name: String;
+begin
+  name := LCLPlatformDisplayNames[WidgetSet.LCLPlatform];
+  Result := (name = 'gtk2') or (name = 'qt') or (name = 'qt5') or (name = 'qt6');
+end;
 
 constructor TPdfThumbnailPanel.Create(AOwner: TComponent);
 begin
@@ -187,6 +215,7 @@ end;
 
 destructor TPdfThumbnailPanel.Destroy;
 begin
+  Application.RemoveAsyncCalls(Self);
   FreeAndNil(FCache);
   FLabelFont.Free;
   inherited Destroy;
@@ -437,16 +466,23 @@ begin
   Result := lo;
 end;
 
-function TPdfThumbnailPanel.ClampedRange(AExtent, AViewportExtent: Integer; out AScale: Double): Integer;
+function TPdfThumbnailPanel.ClampedRange(AExtent, AViewportExtent: Integer; out AScale: Double; AMaxRange: Integer): Integer;
 begin
-  if AExtent <= MAX_NATIVE_SCROLL_RANGE then
+  if AMaxRange <= 0 then
+  begin
+    if IsGtk2 then
+      AMaxRange := GTK2_MAX_SCROLL_RANGE
+    else
+      AMaxRange := MAX_NATIVE_SCROLL_RANGE;
+  end;
+  if AExtent <= AMaxRange then
   begin
     Result := AExtent;
     AScale := 1.0;
   end
   else
   begin
-    Result := MAX_NATIVE_SCROLL_RANGE;
+    Result := AMaxRange;
     { Win32 clamps Position to (Range - raw ClientWidth/Height), not
       (Range - Page) as documented. }
     if AViewportExtent < Result then
@@ -454,6 +490,52 @@ begin
     else
       AScale := AExtent / Result;
   end;
+end;
+
+// gtk2 only, see TPdfContinuousLayout.MouseWheel in PdfiumViewer.pas.
+function TPdfThumbnailPanel.MainAxisWheel(AWheelDelta: Integer): Boolean;
+var
+  viewportExtent: Integer;
+  scale: Double;
+begin
+  Result := IsGtk2 and (Length(FLineStart) > 0);
+  if not Result then
+    exit;
+  if FOrientation = toVertical then
+    viewportExtent := ClientHeight
+  else
+    viewportExtent := ClientWidth;
+  ClampedRange(FLineStart[High(FLineStart)], viewportExtent, scale, MAX_NATIVE_SCROLL_RANGE);
+  Inc(FPendingWheel, Round(Power(viewportExtent, 2 / 3) * scale * AWheelDelta / 120));
+  if FWheelQueued then
+    exit;
+  FWheelQueued := True;
+  Application.QueueAsyncCall(@ApplyPendingWheel, 0);
+end;
+
+procedure TPdfThumbnailPanel.ApplyPendingWheel(AData: PtrInt);
+var
+  step: Integer;
+begin
+  FWheelQueued := False;
+  step := FPendingWheel;
+  FPendingWheel := 0;
+  if (step <> 0) and (Length(FLineStart) > 0) then
+    SetMainAxisScrollPos(MainAxisScrollPos - step);
+end;
+
+function TPdfThumbnailPanel.DoMouseWheel(Shift: TShiftState; WheelDelta: Integer; MousePos: TPoint): Boolean;
+begin
+  Result := inherited DoMouseWheel(Shift, WheelDelta, MousePos);
+  if not Result and (FOrientation = toVertical) and not (ssShift in Shift) then
+    Result := MainAxisWheel(WheelDelta);
+end;
+
+function TPdfThumbnailPanel.DoMouseWheelHorz(Shift: TShiftState; WheelDelta: Integer; MousePos: TPoint): Boolean;
+begin
+  Result := inherited DoMouseWheelHorz(Shift, WheelDelta, MousePos);
+  if not Result and (FOrientation = toHorizontal) then
+    Result := MainAxisWheel(-WheelDelta);
 end;
 
 function TPdfThumbnailPanel.MainAxisScrollPos: Integer;
@@ -757,9 +839,35 @@ begin
     FOnCacheComplete(Self);
 end;
 
+// See TPdfViewer.ScrollBy: inherited is needed on qt and gtk2.
 procedure TPdfThumbnailPanel.ScrollBy(DeltaX, DeltaY: Integer);
+var
+  dx, dy: Integer;
 begin
+  if HandleAllocated then
+  begin
+    inherited ScrollBy(DeltaX, DeltaY);
+    Inc(FWSScrollX, DeltaX);
+    Inc(FWSScrollY, DeltaY);
+    // See TPdfViewer.SyncWSScroll.
+    dx := -HorzScrollBar.Position - FWSScrollX;
+    dy := -VertScrollBar.Position - FWSScrollY;
+    if WidgetsetSumsScrollBy and ((dx <> 0) or (dy <> 0)) then
+      inherited ScrollBy(dx, dy);
+    FWSScrollX := -HorzScrollBar.Position;
+    FWSScrollY := -VertScrollBar.Position;
+  end;
   PinPaintBoxBounds;
+  // gtk2 paints the strip uncovered by scrolling only once scrolling stops.
+  if FPaintBox <> nil then
+    FPaintBox.Update;
+end;
+
+procedure TPdfThumbnailPanel.CreateWnd;
+begin
+  inherited CreateWnd;
+  FWSScrollX := -HorzScrollBar.Position;
+  FWSScrollY := -VertScrollBar.Position;
 end;
 
 procedure TPdfThumbnailPanel.ScrollToPage(APageIndex: Integer);

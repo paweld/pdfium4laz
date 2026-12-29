@@ -54,6 +54,7 @@ type
     procedure QueueReady(AIndex: Integer);
     procedure DoConvertBitmap;
     procedure DoResizeConvertedBitmap;
+    procedure DoMakeDisplayBitmap;
     procedure DoCompositeCurrentImage;
     { FPC does not support a default value for a record-typed parameter,
       hence a second constructor instead of a defaulted AScheme parameter. }
@@ -244,6 +245,11 @@ begin
   FConvertResult := resized;
 end;
 
+procedure TPdfThumbnailCache.DoMakeDisplayBitmap;
+begin
+  FConvertResult := PdfDisplayBitmap(FConvertResult);
+end;
+
 procedure TPdfThumbnailCache.DoCompositeCurrentImage;
 begin
   FPdfLock.Enter;
@@ -417,6 +423,13 @@ begin
     FPDFBitmap_Destroy(fpdfBitmap);
   finally
     FPdfLock.Leave;
+  end;
+  if PdfDisplayBitmapNeeded then
+  begin
+    FConvertResult := bmp;
+    Synchronize(@DoMakeDisplayBitmap);
+    bmp := FConvertResult;
+    FConvertResult := nil;
   end;
   list := FBitmaps.LockList;
   try
