@@ -13,7 +13,7 @@
     </CompilerOptions>
     <Description Value="Object Pascal bindings and visual components for the PDFium library."/>
     <License Value="MIT"/>
-    <Version Major="1" Minor="2" Release="2"/>
+    <Version Major="1" Minor="2" Release="3"/>
     <Files>
       <Item>
         <Filename Value="src/PdfiumLib.pas"/>
@@ -72,6 +72,10 @@
       <Item>
         <Filename Value="src/PdfiumPdfA.pas"/>
         <UnitName Value="PdfiumPdfA"/>
+      </Item>
+      <Item>
+        <Filename Value="src/PdfiumCreate.pas"/>
+        <UnitName Value="PdfiumCreate"/>
       </Item>
     </Files>
     <RequiredPkgs>

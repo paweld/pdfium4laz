@@ -54,6 +54,7 @@ type
   FPDF_LINK = Pointer;
   FPDF_ATTACHMENT = Pointer;
   FPDF_PAGEOBJECT = Pointer;
+  FPDF_FONT = Pointer;
 
   FPDF_BOOL = Integer;
   { C "unsigned long": 32-bit on Windows, but 64-bit on Linux/macOS x86_64/aarch64 (LP64).
@@ -168,6 +169,13 @@ const
   FPDF_PAGEOBJ_SHADING  = 4;
   FPDF_PAGEOBJ_FORM     = 5;
 
+  FPDF_FONT_TYPE1    = 1;
+  FPDF_FONT_TRUETYPE = 2;
+
+  FPDF_FILLMODE_NONE      = 0;
+  FPDF_FILLMODE_ALTERNATE = 1;
+  FPDF_FILLMODE_WINDING   = 2;
+
   PDFACTION_UNSUPPORTED = 0;
   PDFACTION_GOTO        = 1;
   PDFACTION_REMOTEGOTO  = 2;
@@ -242,6 +250,11 @@ function PdfiumVersion: String;
 
 { Always False on non-Windows - PDFium does not export FPDF_RenderPage there. }
 function PdfiumRenderPageAvailable: Boolean;
+
+{ True when every page-content creation function (FPDFPage_New, FPDFText_LoadFont,
+  FPDFPath_*, FPDFPageObj_NewImageObj, ...) was found in the loaded PDFium library.
+  Needed by PdfiumCreate.pas; False when the library is not loaded. }
+function PdfiumEditingAvailable: Boolean;
 
 procedure PdfiumCheckLoaded;
 
@@ -382,6 +395,43 @@ var
   FPDF_RenderPage_Close: procedure(page: FPDF_PAGE); cdecl;
 
   FPDFPage_GetThumbnailAsBitmap: function(page: FPDF_PAGE): FPDF_BITMAP; cdecl;
+
+  { Page content creation (see PdfiumCreate.pas). Bound with BindOptionalProc, so a
+    PDFium build lacking any of them still loads - check PdfiumEditingAvailable
+    before calling. Colors are 0..255 per channel; page space has its origin at the
+    bottom-left corner, in points (1/72 inch). }
+  FPDFPage_New: function(document: FPDF_DOCUMENT; page_index: Integer; width, height: Double): FPDF_PAGE; cdecl;
+  { Takes ownership of page_obj. }
+  FPDFPage_InsertObject: procedure(page: FPDF_PAGE; page_obj: FPDF_PAGEOBJECT); cdecl;
+  { Mandatory after inserting/changing objects and before saving. }
+  FPDFPage_GenerateContent: function(page: FPDF_PAGE): FPDF_BOOL; cdecl;
+  { Sets the page's own /MediaBox (points), overriding any inherited one. }
+  FPDFPage_SetMediaBox: procedure(page: FPDF_PAGE; left, bottom, right, top: Single); cdecl;
+  FPDFPageObj_Destroy: procedure(page_obj: FPDF_PAGEOBJECT); cdecl;
+  FPDFPageObj_Transform: procedure(page_object: FPDF_PAGEOBJECT; a, b, c, d, e, f: Double); cdecl;
+  FPDFPageObj_SetFillColor: function(page_object: FPDF_PAGEOBJECT; R, G, B, A: LongWord): FPDF_BOOL; cdecl;
+  FPDFPageObj_SetStrokeColor: function(page_object: FPDF_PAGEOBJECT; R, G, B, A: LongWord): FPDF_BOOL; cdecl;
+  FPDFPageObj_SetStrokeWidth: function(page_object: FPDF_PAGEOBJECT; width: Single): FPDF_BOOL; cdecl;
+
+  { font_type is FPDF_FONT_TYPE1 or FPDF_FONT_TRUETYPE; cid <> 0 loads it as a CID
+    (Identity-H) font, which maps the full Unicode range. }
+  FPDFText_LoadFont: function(document: FPDF_DOCUMENT; data: PByte; size: LongWord; font_type: Integer; cid: FPDF_BOOL): FPDF_FONT; cdecl;
+  FPDFFont_Close: procedure(font: FPDF_FONT); cdecl;
+  FPDFPageObj_CreateTextObj: function(document: FPDF_DOCUMENT; font: FPDF_FONT; font_size: Single): FPDF_PAGEOBJECT; cdecl;
+  { text is NUL-terminated UTF-16LE. }
+  FPDFText_SetText: function(text_object: FPDF_PAGEOBJECT; text: PWideChar): FPDF_BOOL; cdecl;
+
+  FPDFPageObj_CreateNewPath: function(x, y: Single): FPDF_PAGEOBJECT; cdecl;
+  FPDFPath_MoveTo: function(path: FPDF_PAGEOBJECT; x, y: Single): FPDF_BOOL; cdecl;
+  FPDFPath_LineTo: function(path: FPDF_PAGEOBJECT; x, y: Single): FPDF_BOOL; cdecl;
+  FPDFPath_BezierTo: function(path: FPDF_PAGEOBJECT; x1, y1, x2, y2, x3, y3: Single): FPDF_BOOL; cdecl;
+  FPDFPath_Close: function(path: FPDF_PAGEOBJECT): FPDF_BOOL; cdecl;
+  { fillmode is one of FPDF_FILLMODE_*; stroke <> 0 also draws the outline. }
+  FPDFPath_SetDrawMode: function(path: FPDF_PAGEOBJECT; fillmode: Integer; stroke: FPDF_BOOL): FPDF_BOOL; cdecl;
+
+  FPDFPageObj_NewImageObj: function(document: FPDF_DOCUMENT): FPDF_PAGEOBJECT; cdecl;
+  { pages may be nil with count = 0 (the image is not yet placed on any loaded page). }
+  FPDFImageObj_SetBitmap: function(pages: Pointer; count: Integer; image_object: FPDF_PAGEOBJECT; bitmap: FPDF_BITMAP): FPDF_BOOL; cdecl;
 
 implementation
 
@@ -636,6 +686,28 @@ begin
 
   BindProc('FPDFPage_GetThumbnailAsBitmap', Pointer(FPDFPage_GetThumbnailAsBitmap));
 
+  BindOptionalProc('FPDFPage_New', Pointer(FPDFPage_New));
+  BindOptionalProc('FPDFPage_InsertObject', Pointer(FPDFPage_InsertObject));
+  BindOptionalProc('FPDFPage_GenerateContent', Pointer(FPDFPage_GenerateContent));
+  BindOptionalProc('FPDFPage_SetMediaBox', Pointer(FPDFPage_SetMediaBox));
+  BindOptionalProc('FPDFPageObj_Destroy', Pointer(FPDFPageObj_Destroy));
+  BindOptionalProc('FPDFPageObj_Transform', Pointer(FPDFPageObj_Transform));
+  BindOptionalProc('FPDFPageObj_SetFillColor', Pointer(FPDFPageObj_SetFillColor));
+  BindOptionalProc('FPDFPageObj_SetStrokeColor', Pointer(FPDFPageObj_SetStrokeColor));
+  BindOptionalProc('FPDFPageObj_SetStrokeWidth', Pointer(FPDFPageObj_SetStrokeWidth));
+  BindOptionalProc('FPDFText_LoadFont', Pointer(FPDFText_LoadFont));
+  BindOptionalProc('FPDFFont_Close', Pointer(FPDFFont_Close));
+  BindOptionalProc('FPDFPageObj_CreateTextObj', Pointer(FPDFPageObj_CreateTextObj));
+  BindOptionalProc('FPDFText_SetText', Pointer(FPDFText_SetText));
+  BindOptionalProc('FPDFPageObj_CreateNewPath', Pointer(FPDFPageObj_CreateNewPath));
+  BindOptionalProc('FPDFPath_MoveTo', Pointer(FPDFPath_MoveTo));
+  BindOptionalProc('FPDFPath_LineTo', Pointer(FPDFPath_LineTo));
+  BindOptionalProc('FPDFPath_BezierTo', Pointer(FPDFPath_BezierTo));
+  BindOptionalProc('FPDFPath_Close', Pointer(FPDFPath_Close));
+  BindOptionalProc('FPDFPath_SetDrawMode', Pointer(FPDFPath_SetDrawMode));
+  BindOptionalProc('FPDFPageObj_NewImageObj', Pointer(FPDFPageObj_NewImageObj));
+  BindOptionalProc('FPDFImageObj_SetBitmap', Pointer(FPDFImageObj_SetBitmap));
+
   {$IFDEF WINDOWS}
   BindOptionalProc('FPDF_RenderPage', Pointer(FPDF_RenderPage));
   {$ENDIF}
@@ -755,6 +827,28 @@ begin
 
   Pointer(FPDFPage_GetThumbnailAsBitmap) := nil;
 
+  Pointer(FPDFPage_New) := nil;
+  Pointer(FPDFPage_InsertObject) := nil;
+  Pointer(FPDFPage_GenerateContent) := nil;
+  Pointer(FPDFPage_SetMediaBox) := nil;
+  Pointer(FPDFPageObj_Destroy) := nil;
+  Pointer(FPDFPageObj_Transform) := nil;
+  Pointer(FPDFPageObj_SetFillColor) := nil;
+  Pointer(FPDFPageObj_SetStrokeColor) := nil;
+  Pointer(FPDFPageObj_SetStrokeWidth) := nil;
+  Pointer(FPDFText_LoadFont) := nil;
+  Pointer(FPDFFont_Close) := nil;
+  Pointer(FPDFPageObj_CreateTextObj) := nil;
+  Pointer(FPDFText_SetText) := nil;
+  Pointer(FPDFPageObj_CreateNewPath) := nil;
+  Pointer(FPDFPath_MoveTo) := nil;
+  Pointer(FPDFPath_LineTo) := nil;
+  Pointer(FPDFPath_BezierTo) := nil;
+  Pointer(FPDFPath_Close) := nil;
+  Pointer(FPDFPath_SetDrawMode) := nil;
+  Pointer(FPDFPageObj_NewImageObj) := nil;
+  Pointer(FPDFImageObj_SetBitmap) := nil;
+
   {$IFDEF WINDOWS}
   Pointer(FPDF_RenderPage) := nil;
   {$ENDIF}
@@ -767,6 +861,18 @@ begin
   {$ELSE}
   Result := False;
   {$ENDIF}
+end;
+
+function PdfiumEditingAvailable: Boolean;
+begin
+  Result := PdfiumLoaded and Assigned(FPDFPage_New) and Assigned(FPDFPage_InsertObject) and
+    Assigned(FPDFPage_GenerateContent) and Assigned(FPDFPage_SetMediaBox) and Assigned(FPDFPageObj_Destroy) and Assigned(FPDFPageObj_Transform) and
+    Assigned(FPDFPageObj_SetFillColor) and Assigned(FPDFPageObj_SetStrokeColor) and
+    Assigned(FPDFPageObj_SetStrokeWidth) and Assigned(FPDFText_LoadFont) and Assigned(FPDFFont_Close) and
+    Assigned(FPDFPageObj_CreateTextObj) and Assigned(FPDFText_SetText) and Assigned(FPDFPageObj_CreateNewPath) and
+    Assigned(FPDFPath_MoveTo) and Assigned(FPDFPath_LineTo) and Assigned(FPDFPath_BezierTo) and
+    Assigned(FPDFPath_Close) and Assigned(FPDFPath_SetDrawMode) and Assigned(FPDFPageObj_NewImageObj) and
+    Assigned(FPDFImageObj_SetBitmap);
 end;
 
 procedure PdfiumInitialize(const ALibraryPath: String = '');
