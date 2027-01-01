@@ -91,6 +91,9 @@ type
   public
     constructor Create(const ALibraryPath: String = '');
     destructor Destroy; override;
+    { Replaces the current document with a new empty one (no pages), to be
+      filled through the page-editing functions - see PdfiumCreate.pas. }
+    procedure CreateNew;
     procedure LoadFromFile(const AFileName: String; const APassword: String = '');
     procedure LoadFromStream(AStream: TStream; const APassword: String = '');
     procedure Close;
@@ -464,6 +467,19 @@ begin
   FLock.Free;
   PdfiumFinalize;
   inherited Destroy;
+end;
+
+procedure TPdfDocument.CreateNew;
+begin
+  Close;
+  FLock.Enter;
+  try
+    FHandle := FPDF_CreateNewDocument();
+  finally
+    FLock.Leave;
+  end;
+  if FHandle = nil then
+    raise EPdfiumError.Create('CreateNew: PDFium could not create the document.');
 end;
 
 procedure TPdfDocument.LoadFromFile(const AFileName: String; const APassword: String = '');
