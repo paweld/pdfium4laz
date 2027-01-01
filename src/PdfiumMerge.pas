@@ -5,7 +5,7 @@ unit PdfiumMerge;
 interface
 
 uses
-  Classes, SysUtils, base64, PdfiumLib, PdfiumCore, PdfiumPdfA;
+  Classes, SysUtils, PdfiumLib, PdfiumCore, PdfiumPdfA;
 
 { AConformance other than pdfaNone: every source must be PDF/A-3 of at least
   that level (EPdfiumError otherwise) and the result is written with that
@@ -22,46 +22,16 @@ procedure PdfSplitRange(const ASourceFile: String; const AOutputFile: String; AF
 
 implementation
 
-const
-  { Minimal blank-page PDF used as a "shell" document for split operations.
-    KNOWN BUG worked around here: FPDF_CreateNewDocument's handle crashes on
-    every subsequent call in this PDFium build. }
-  BLANK_PDF_TEMPLATE_BASE64 =
-    'JVBERi0xLjMKJenr8b8KMSAwIG9iago8PAovQ291bnQgMQovS2lkcyBbMyAwIFJdCi9NZWRpYUJv' +
-    'eCBbMCAwIDU5NS4yOCA4NDEuODldCi9UeXBlIC9QYWdlcwo+PgplbmRvYmoKMiAwIG9iago8PAov' +
-    'T3BlbkFjdGlvbiBbMyAwIFIgL0ZpdEggbnVsbF0KL1BhZ2VMYXlvdXQgL09uZUNvbHVtbgovUGFn' +
-    'ZXMgMSAwIFIKL1R5cGUgL0NhdGFsb2cKPj4KZW5kb2JqCjMgMCBvYmoKPDwKL0NvbnRlbnRzIDQg' +
-    'MCBSCi9QYXJlbnQgMSAwIFIKL1Jlc291cmNlcyA1IDAgUgovVHlwZSAvUGFnZQo+PgplbmRvYmoK' +
-    'NCAwIG9iago8PAovRmlsdGVyIC9GbGF0ZURlY29kZQovTGVuZ3RoIDE5Cj4+CnN0cmVhbQp4nDNS' +
-    '8OIy0DM1VyjnAgAL/AISCmVuZHN0cmVhbQplbmRvYmoKNSAwIG9iago8PAovUHJvY1NldCBbL1BE' +
-    'RiAvVGV4dCAvSW1hZ2VCIC9JbWFnZUMgL0ltYWdlSV0KPj4KZW5kb2JqCjYgMCBvYmoKPDwKL0Ny' +
-    'ZWF0aW9uRGF0ZSAoRDoyMDI2MDkwNTA2NTE1N1opCj4+CmVuZG9iagp4cmVmCjAgNwowMDAwMDAw' +
-    'MDAwIDY1NTM1IGYgCjAwMDAwMDAwMTUgMDAwMDAgbiAKMDAwMDAwMDEwMiAwMDAwMCBuIAowMDAw' +
-    'MDAwMjA1IDAwMDAwIG4gCjAwMDAwMDAyODUgMDAwMDAgbiAKMDAwMDAwMDM3NSAwMDAwMCBuIAow' +
-    'MDAwMDAwNDQyIDAwMDAwIG4gCnRyYWlsZXIKPDwKL1NpemUgNwovUm9vdCAyIDAgUgovSW5mbyA2' +
-    'IDAgUgovSUQgWzxENkRFN0Y4NDNDNzk1QjVEQUZBNTRBNzhFNkJFNTJDNT48RDZERTdGODQzQzc5' +
-    'NUI1REFGQTU0QTc4RTZCRTUyQzU+XQo+PgpzdGFydHhyZWYKNDk3CiUlRU9GCg==';
-
-var
-  gBlankTemplateBytes: String;
-
-procedure EnsureBlankTemplateLoaded;
+function CreateEmptyDocument: FPDF_DOCUMENT;
 begin
-  if gBlankTemplateBytes = '' then
-    gBlankTemplateBytes := DecodeStringBase64(BLANK_PDF_TEMPLATE_BASE64);
-end;
-
-function CreateShellDocument: FPDF_DOCUMENT;
-begin
-  EnsureBlankTemplateLoaded;
   PdfiumGlobalLock.Enter;
   try
-    Result := FPDF_LoadMemDocument64(@gBlankTemplateBytes[1], Length(gBlankTemplateBytes), nil);
+    Result := FPDF_CreateNewDocument();
   finally
     PdfiumGlobalLock.Leave;
   end;
   if Result = nil then
-    raise EPdfiumError.Create('Could not load the internal blank document template.');
+    raise EPdfiumError.Create('Could not create an empty document.');
 end;
 
 type
@@ -169,8 +139,7 @@ begin
     PdfMergeStreamsPdfA3(ASources, ADest, AConformance);
     exit;
   end;
-  { The first source doubles as the growing destination document - it already
-    is a real loaded FPDF_DOCUMENT, sidestepping FPDF_CreateNewDocument. }
+  // The first source doubles as the growing destination document.
   destDoc := TPdfDocument.Create;
   try
     destDoc.LoadFromStream(ASources[0]);
@@ -231,7 +200,7 @@ end;
 
 procedure PdfSplitToStream(ASource: TStream; const APages: array of Integer; ADest: TStream; AConformance: TPdfA3Conformance);
 var
-  shellDoc: FPDF_DOCUMENT;
+  destDoc: FPDF_DOCUMENT;
   srcDoc: TPdfDocument;
   indices: array of Integer;
   i: Integer;
@@ -249,14 +218,14 @@ begin
   for i := 0 to High(APages) do
     indices[i] := APages[i];
 
-  shellDoc := CreateShellDocument;
+  destDoc := CreateEmptyDocument;
   try
     srcDoc := TPdfDocument.Create;
     try
       srcDoc.LoadFromStream(ASource);
       PdfiumGlobalLock.Enter;
       try
-        imported := FPDF_ImportPagesByIndex(shellDoc, srcDoc.Handle, @indices[0], Length(indices), 0);
+        imported := FPDF_ImportPagesByIndex(destDoc, srcDoc.Handle, @indices[0], Length(indices), 0);
       finally
         PdfiumGlobalLock.Leave;
       end;
@@ -265,19 +234,11 @@ begin
     finally
       srcDoc.Free;
     end;
-    { The template's own placeholder page was pushed to the end by the import
-      above; discard it before saving. }
-    PdfiumGlobalLock.Enter;
-    try
-      FPDFPage_Delete(shellDoc, Length(indices));
-    finally
-      PdfiumGlobalLock.Leave;
-    end;
-    SaveDocumentToStream(shellDoc, ADest);
+    SaveDocumentToStream(destDoc, ADest);
   finally
     PdfiumGlobalLock.Enter;
     try
-      FPDF_CloseDocument(shellDoc);
+      FPDF_CloseDocument(destDoc);
     finally
       PdfiumGlobalLock.Leave;
     end;

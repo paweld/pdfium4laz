@@ -13,7 +13,7 @@
     </CompilerOptions>
     <Description Value="Object Pascal bindings and visual components for the PDFium library."/>
     <License Value="MIT"/>
-    <Version Major="1" Minor="2" Release="1"/>
+    <Version Major="1" Minor="2" Release="2"/>
     <Files>
       <Item>
         <Filename Value="src/PdfiumLib.pas"/>
